@@ -433,15 +433,34 @@ __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t valu
 }  // namespace
 
 namespace {
+// The plan of a group whose every routed expert is resident: one group a distinct expert, in the order of its first
+// occurrence, its entries in ascending order - exactly the host's loop.  Each entry works out its own place in parallel
+// (its expert's first occurrence, the group's number and start, its rank in the group) from the ids in shared memory;
+// the serial one-thread form of the same loop took ~20 us a call on a 24-entry window (dependent global loads).
+constexpr int kPlanMaxEntries = 256;
 __global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
                                      uint32_t ring) {
-    // one thread: at most kVerifyMaxT * 10 entries, the host's exact loop
-    for (int i = 0; i < n; ++i) {
+    __shared__ int32_t s_id[kPlanMaxEntries];
+    __shared__ int32_t s_first[kPlanMaxEntries];
+    __shared__ int s_bad;
+    const int t = threadIdx.x, nt = blockDim.x;
+    if (t == 0) s_bad = 0;
+    __syncthreads();
+    for (int i = t; i < n; i += nt) {
         const int32_t e = ids[i];
-        if (e < 0 || e >= n_expert || res[e] < 0) { *skip = 0; return; }
+        s_id[i] = e;
+        if (e < 0 || e >= n_expert || res[e] < 0) s_bad = 1;
     }
+    __syncthreads();
+    if (s_bad) { if (t == 0) *skip = 0; return; }   // an expert not resident: the host plans this group
+    for (int i = t; i < n; i += nt) {
+        int f = i;
+        for (int j = 0; j < i; ++j) if (s_id[j] == s_id[i]) { f = j; break; }
+        s_first[i] = f;
+    }
+    __syncthreads();
     int32_t* counts = pl;
     int32_t* start = pl + 4;
     int32_t* dst = start + capx + 1;
@@ -449,30 +468,35 @@ __global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int
     const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
     unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
     int32_t* start2 = pl + ptr_off + 4 * capx;
-    int groups = 0, entries = 0;
-    for (int i0 = 0; i0 < n; ++i0) {
-        bool first = true;
-        for (int j = 0; j < i0; ++j) if (ids[j] == ids[i0]) { first = false; break; }
-        if (!first) continue;
-        const int32_t slot = res[ids[i0]];
-        ptr[groups] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
-        start[groups] = entries;
-        for (int i = i0; i < n; ++i)
-            if (ids[i] == ids[i0]) {
-                // an entry belongs to i0's group when its first occurrence is i0: the same expert id
-                dst[entries] = i;
-                tok[entries] = i / k;
-                ++entries;
-            }
-        ++groups;
+    for (int i = t; i < n; i += nt) {
+        const int f = s_first[i];
+        int grp = 0, st = 0, rank = 0;
+        for (int j = 0; j < n; ++j) {
+            const int fj = s_first[j];
+            grp += (j < f && fj == j);          // groups opened before this one
+            st += (fj < f);                     // their entries come first
+            rank += (j < i && fj == f);         // this group's entries before this one
+        }
+        dst[st + rank] = i;
+        tok[st + rank] = i / k;
+        if (i == f) {
+            const int32_t slot = res[s_id[i]];
+            ptr[grp] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            start[grp] = st;
+        }
     }
-    start[groups] = entries;
-    start2[0] = entries;
-    counts[0] = groups;
-    counts[1] = entries;
-    counts[2] = 0;
-    __threadfence();
-    *skip = ring;
+    __syncthreads();
+    if (t == 0) {
+        int groups = 0;
+        for (int i = 0; i < n; ++i) groups += (s_first[i] == i);
+        start[groups] = n;
+        start2[0] = n;
+        counts[0] = groups;
+        counts[1] = n;
+        counts[2] = 0;
+        __threadfence();
+        *skip = ring;
+    }
 }
 __global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
     if (*skip == value) return;
@@ -499,8 +523,9 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream) {
-    resident_plan_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                             blob, plan, capx, skip, ring);
+    if (n_entries > kPlanMaxEntries) { std::fprintf(stderr, "resident_plan: %d entries\n", n_entries); std::exit(1); }
+    resident_plan_kernel<<<1, 64, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
+                                                              blob, plan, capx, skip, ring);
     check("resident_plan");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
