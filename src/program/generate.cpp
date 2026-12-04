@@ -9516,6 +9516,8 @@ int main(int argc, char** argv) {
                     "speculation", (long long) rounds, o.spec, (long long) drafts_ok, (long long) drafts_total,
                     drafts_total > 0 ? (double) drafts_ok / (double) drafts_total : 0.0,
                     rounds > 0 ? (double) (drafts_ok + rounds) / (double) rounds : 0.0);
+        if (const std::string pr = ver.profile_report(); !pr.empty())   // MAYA_VERIFY_PROFILE=1: the window's GPU stages
+            std::printf("%-24s%s\n", "verify GPU stages ms", pr.c_str());
         if (o.spec_min_p > 0.0) {
             std::printf("%-24s", "window sizes");
             for (size_t i = 1; i < window_hist.size(); ++i) std::printf(" T%zu:%lld", i, (long long) window_hist[i]);
