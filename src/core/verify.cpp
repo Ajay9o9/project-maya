@@ -273,7 +273,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     Bump count;
     carve(count);
     if (cudaMalloc(&arena_, count.used) != cudaSuccess) {
-        err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit";
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit (" +
+              std::to_string(fr >> 20) + " MiB free)";
         return false;
     }
     cudaMemset(arena_, 0, count.used);
@@ -984,7 +987,10 @@ bool Verifier::capture(int T, std::string& err) {
     const cudaError_t ie = cudaGraphInstantiate(&exec_[T], graph, 0);
     cudaGraphDestroy(graph);
     if (ie != cudaSuccess) {
-        err = std::string("verify: instantiate: ") + cudaGetErrorString(ie);
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        err = std::string("verify: instantiate: ") + cudaGetErrorString(ie) + " (" + std::to_string(fr >> 20) +
+              " MiB free)";
         return false;
     }
     const cudaError_t ue = cudaGraphUpload(exec_[T], cs_);

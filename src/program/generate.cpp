@@ -266,7 +266,10 @@ struct Options {
     bool no_fast_select = false;       ///< plan v0.3 P7 A/B: FP64 row scores + bit-serial cell top-k
     /// Plan v0.3 P4: `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session
     /// and the KV state, minus this reserve for the graphs, the hit scratch and the head.
-    int vram_reserve_mib = 700;
+    // 850: with the verify graph's branch streams (shared expert, PCIe and CPU shares) a Qwen4-35B-A3B window graph
+    // instantiates larger, and on an RTX 3090 beside a desktop 3 of ~60 runs at 700 failed "verify: instantiate:
+    // out of memory" (or "the device arena does not fit")
+    int vram_reserve_mib = 850;
     bool vram_reserve_given = false;   ///< --vram-reserve-mib on the command line (--glm-pack: a small card's default gives way)
     /// `--vram-reserve-later-mib N` (--glm-pack): the reserve on a layer split's later GPUs (-1: --vram-reserve-mib's)
     int vram_reserve_later_mib = -1;
@@ -394,7 +397,7 @@ void usage() {
                  "  --expert-cache auto|N  (--glm-pack) the expert pool in VRAM: auto (the default) takes the free\n"
                  "                       VRAM less the reserve and checks it again once written; N caps the first\n"
                  "                       GPU's at N of its largest experts.  Env: MAYA_GLM_EXPERT_CACHE\n"
-                 "  --vram-reserve-mib N (--glm-pack) VRAM kept free beside the expert pool (default 700; a small\n"
+                 "  --vram-reserve-mib N (--glm-pack) VRAM kept free beside the expert pool (default 850; a small\n"
                  "                       card's gives way to the pool's floor).  Env: MAYA_GLM_RESERVE_MB\n"
                  "  --vram-reserve-later-mib N  (--glm-pack) the same on a split's later GPUs (default: the above).\n"
                  "                       Env: MAYA_GLM_RESERVE_LATER_MB\n"
