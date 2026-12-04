@@ -18,4 +18,9 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
 /// n_tok rows (parts [n,k,N], weights [n,k], shared/output [n,N]) in one launch, each as the single call.
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream);
+/// moe_hit_add (the GPU's rows dst[0, *count) of `parts` += hit_out) and native_moe_combine_multi in one launch,
+/// bitwise the two; n_tok * k <= 256.
+void native_moe_combine_hits_multi(const float* parts, const float* hit_out, const int32_t* dst, const int32_t* count,
+                                   const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
+                                   int n_tok, void* stream);
 }

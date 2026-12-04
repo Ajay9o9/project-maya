@@ -678,6 +678,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
         if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled()) {
             try {
+                // one launch, the GEMV's last block running the top-k (bitwise the two below); MAYA_ROUTER_FUSE=0: two
+                static const bool fuse_router = [] { const char* e = std::getenv("MAYA_ROUTER_FUSE"); return !(e && e[0] == '0'); }();
+                if (fuse_router && native_router_fused_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                             logits_ + tb * NE, (int) N, (int) NE, (int) K, n, ids_ + tb * K,
+                                                             w_ + tb * K, cs)) {
+                } else {
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
                 // the fused top-k (llama.cpp's topk-moe contract) where it is instantiated - 512 x 10, 256 x 8 (Qwen4-35B-A3B) -
@@ -685,6 +691,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (native_router_topk_supported((int) NE, (int) K))
                     native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
                 else router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
+                }
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else
         for (int t = tb; t < te; ++t) {
@@ -850,6 +857,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             err = "verify: shared expert join failed";
             return false;
         }
+        static const bool fuse_hits = [] { const char* e = std::getenv("MAYA_COMBINE_FUSE"); return !(e && e[0] == '0'); }();
+        if (fuse_hits && dec_batch && n > 1 && native_moe_combine_enabled() && n * K <= 256) {
+            // the hits' add and the combine in one launch (bitwise the two); MAYA_COMBINE_FUSE=0: two
+            try {
+                native_moe_combine_hits_multi(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
+                                              shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
+            } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+        } else {
         moe_hit_add(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, cap, N, cs);
         if (dec_batch && n > 1 && native_moe_combine_enabled()) {   // one launch for the window's rows
             try {
@@ -861,6 +876,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             mb.weights = w_ + t * K; mb.shared = shared_ + t * N;
             if (!moe_combine_parts(g, l, K, mb, parts_ + (size_t) t * K * N, bo_ + t * N, cs, err)) return false;
         }
+        }   // (not fused)
         stamp(l, 24, grp);
         if (l == g.n_layers - 1) {
             for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);

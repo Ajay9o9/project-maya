@@ -767,6 +767,37 @@ __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __
     if (iqs == 0) y[ib].ds = make_half2(d, fmaxf(-65504.0f, fminf(65504.0f, sum)));
 }
 
+// swiglu_entries_kernel and quantize_q8_1_kernel in one launch: each thread forms its h exactly as the first did (and
+// still stores it) and quantizes it with the second's 32-lane block reduction, so h and hq are bitwise the two
+// kernels'.  Between the grouped gate/up and down kernels both were on the critical path of every MoE layer.
+__global__ void swiglu_quantize_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                               float* __restrict__ h, float limit, block_q8_1* __restrict__ y,
+                                               long long n) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float xi;
+    if (limit == INFINITY) {
+        const float g = gate[i];
+        xi = (g / (1.0f + __expf(-g))) * up[i];
+    } else {
+        const float g = fminf(gate[i], limit);
+        const float u = fminf(fmaxf(up[i], -limit), limit);
+        xi = (g / (1.0f + expf(-g))) * u;
+    }
+    h[i] = xi;
+    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    const float d = fminf(amax / 127.0f, 65504.0f);
+    const int8_t q = amax == 0.0f ? 0 : fmaxf(-127.0f, fminf(127.0f, roundf(xi / d)));
+    const long long ib = i / 32, iqs = i % 32;
+    y[ib].qs[iqs] = q;
+    if (iqs == 0) y[ib].ds = make_half2(d, fmaxf(-65504.0f, fminf(65504.0f, sum)));
+}
+
 // ---------------------------------------------------------------- dequant (dequantize.cuh)
 template<typename dst_t> __device__ __forceinline__ dst_t cvt(float v);
 template<> __device__ __forceinline__ float cvt<float>(float v) { return v; }
@@ -1363,8 +1394,13 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     check("native_expert_grouped/gu");
     const long long nh = (long long) cap_entries * L.n_ff;
-    swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, swiglu_limit, nh);
-    quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
+    static const bool fuse = [] { const char* e = std::getenv("MAYA_SWIGLU_FUSE"); return !(e && e[0] == '0'); }();
+    if (fuse && nh % 32 == 0) {   // one launch (bitwise the two below); MAYA_SWIGLU_FUSE=0: two
+        swiglu_quantize_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, swiglu_limit, hq, nh);
+    } else {
+        swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, swiglu_limit, nh);
+        quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
+    }
     const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) cap_groups);
     const bool rwd = expert_rw() && L.n_embd % 16 == 0;
     const dim3 gdrw((unsigned) (L.n_embd / 16), (unsigned) cap_groups);

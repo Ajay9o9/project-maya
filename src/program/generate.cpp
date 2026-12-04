@@ -5067,6 +5067,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--ablate: the GLM engine only (--glm-pack); this model's engine has no refusal ablation\n");
         return 2;
     }
+    // a deeper verify window captures more window graphs (1 .. spec + 2 tokens), each instantiated after the expert cache
+    // took its share: --spec 3 and 4 at the 850 MiB default ran out ("verify: instantiate", 11-27 MiB free)
+    if (!o.vram_reserve_given && o.spec > 2) o.vram_reserve_mib += 128 * (o.spec - 2);
     if (!o.glm_pack.empty()) {
         // GLM without --kv: INT8, as the setup writes it (v1.1.55: KL against the full model within FP16's own
         // run-to-run spread, no new loops; half the latent cache's VRAM); --kv fp16 or MAYA_GLM_KV_INT8=0 keeps FP16
