@@ -123,6 +123,8 @@ Verifier::~Verifier() {
         if (e) cudaGraphExecDestroy(e);
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
     if (cs_) cudaStreamDestroy(cs_);
+    if (side_) { cudaStreamSynchronize(side_); cudaStreamDestroy(side_); }
+    for (cudaEvent_t e : {ev_fork_, ev_join_[0], ev_join_[1]}) if (e) cudaEventDestroy(e);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
@@ -235,6 +237,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
         xq_ = b.take<uint8_t>(maya::kernels::native_q8_1_bytes(max_in, (int) T));
+        sh_xq_ = b.take<uint8_t>(maya::kernels::native_q8_1_bytes(max_in, (int) T));
         qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
         gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
         z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); y_dummy_ = b.take<float>(T * ZV);
@@ -288,6 +291,19 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "verify: stream create failed";
         return false;
+    }
+    {
+        const char* v = std::getenv("MAYA_SHEXP_SIDE");
+        if (!(v && v[0] == '0')) {
+            const bool ok_side = cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) == cudaSuccess &&
+                                 cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) == cudaSuccess &&
+                                 cudaEventCreateWithFlags(&ev_join_[0], cudaEventDisableTiming) == cudaSuccess &&
+                                 cudaEventCreateWithFlags(&ev_join_[1], cudaEventDisableTiming) == cudaSuccess;
+            if (!ok_side) {
+                err = "verify: side stream create failed";
+                return false;
+            }
+        }
     }
     // E-6: a layer whose routed experts are all resident is planned on the device (MAYA_VERIFY_DEVICE_PLAN=1: on;
     // exact, but neutral on RIBPC 1-2 GPUs: off by default)
@@ -662,14 +678,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
             nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
-            nsw.q8_1 = xq_;
-            if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, cs);   // contiguous rows
-            else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, cs);
+            // on the side branch (its own q8_1 scratch): the routed half below runs beside it; post() joins it
+            cudaStream_t ses = cs;
+            if (side_) {
+                if (cudaEventRecord(ev_fork_, cs) != cudaSuccess || cudaStreamWaitEvent(side_, ev_fork_, 0) != cudaSuccess) {
+                    err = "verify: shared expert fork failed";
+                    return false;
+                }
+                ses = side_;
+            }
+            nsw.q8_1 = side_ ? sh_xq_ : xq_;
+            if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, ses);   // contiguous rows
+            else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, ses);
             try {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
-                                    sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, cs);
+                                    sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, ses);
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
+                return false;
+            }
+            if (side_ && cudaEventRecord(ev_join_[grp], side_) != cudaSuccess) {
+                err = "verify: shared expert join failed";
                 return false;
             }
         }
@@ -759,6 +788,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 copy_from_mapped(parts_ + (size_t) tb * K * N, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
         }
         }   // (not all resident)
+        if (side_ && cudaStreamWaitEvent(cs, ev_join_[grp], 0) != cudaSuccess) {   // the shared expert's branch
+            err = "verify: shared expert join failed";
+            return false;
+        }
         moe_hit_add(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, cap, N, cs);
         if (dec_batch && n > 1 && native_moe_combine_enabled()) {   // one launch for the window's rows
             try {
