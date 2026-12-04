@@ -161,6 +161,48 @@ struct GrMulti {
 };
 
 // Step 1 of `gr_down_kernel`, one block per token, same threads and reduction order: rs[t] and xn[t] to global.
+// `gr_norm_multi_kernel` with one block per (token, stream) instead of one per token - THREADS-wide blocks over n_embd
+// values each, HC times the parallelism (a 3-token window: 12 blocks, not 3).  Thread t visits i = t*4 + k*THREADS*4 in
+// the token-wide kernel; when n_embd is a multiple of THREADS*4 (Qwen4-35B-A3B's 2048) stream c's elements among those
+// are exactly c*N + t*4 + k'*THREADS*4, in the same order, so every partial, warp sum and the ordered cross-warp sum is
+// the same - rs and xn are bitwise the token-wide kernel's.  Qwen3.8's 2560 keeps the token-wide kernel.
+template <class G>
+__global__ void __launch_bounds__(THREADS) gr_norm_stream_kernel(GrMulti m) {
+    constexpr int N = G::N, D = G::D;
+    static_assert(N % (THREADS * 4) == 0, "a stream must be whole strides of the token-wide kernel");
+    __shared__ float part[WARPS];
+    __shared__ float s_rs;
+    const int c = blockIdx.y;
+    const FusedGrArgs& a = m.a[blockIdx.x];
+    float* xn = m.xn + (size_t) blockIdx.x * D;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+    float ss = 0.0f;
+    for (int i = c * N + t * 4; i < (c + 1) * N; i += THREADS * 4) {
+        const int d = i - c * N;
+        float4 r = *reinterpret_cast<const float4*>(a.R + i);
+        if (a.apply) {
+            const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + d);
+            r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y);
+            r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
+        }
+        const float4 g = *reinterpret_cast<const float4*>(a.w_norm + i);
+        ss += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+        *reinterpret_cast<float4*>(xn + i) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+    }
+    const float v = warp_sum(ss);
+    if (lane == 0) part[warp] = v;
+    __syncthreads();
+    if (t == 0) {
+        float s2 = 0.0f;
+        for (int w = 0; w < WARPS; ++w) s2 += part[w];
+        s_rs = rsqrtf(s2 / (float) N + a.eps);
+        a.rs[c] = s_rs;
+    }
+    __syncthreads();
+    for (int i = c * N + t; i < (c + 1) * N; i += THREADS) xn[i] *= s_rs;
+}
+
 template <class G>
 __global__ void __launch_bounds__(THREADS) gr_norm_multi_kernel(GrMulti m) {
     constexpr int N = G::N, D = G::D;
@@ -380,7 +422,8 @@ void read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, cudaStream_t
     for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
     m.xn = xn_scratch;
     m.T = n_tok;
-    gr_norm_multi_kernel<G><<<n_tok, THREADS, 0, st>>>(m);
+    if constexpr (G::N % (THREADS * 4) == 0) gr_norm_stream_kernel<G><<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
+    else gr_norm_multi_kernel<G><<<n_tok, THREADS, 0, st>>>(m);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
     switch (down_rows(G::LR)) {
         case 1: launch_down<G, 1>(a, m, n_tok, xn_scratch, st); break;
