@@ -20,6 +20,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace maya::prefill {
 
@@ -88,6 +89,12 @@ public:
     /// earlier stage is a chunk or more ahead of the last one by the time `on_chunk` runs, so this is where a
     /// mid-prompt checkpoint takes each stage's part.  Runs on that stage's thread, with its device current.
     std::function<bool(int64_t done, std::string& err)> on_stage_chunk;
+
+    /// DFlash taps: after the attention read of layer tap_layers[k], tap(k, rows, T, p0, stream) with the chunk's
+    /// mixed rows (device, T x n_embd: positions p0 .., valid until the stream moves on) - the drafter's context.
+    /// Called on the prefill stream's order (queue copies on `stream`).  Empty: no taps.
+    std::vector<int> tap_layers;
+    std::function<bool(int k, const float* rows, int64_t T, int64_t p0, void* stream, std::string& err)> tap;
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;

@@ -329,7 +329,7 @@ __global__ void kv_pos_kernel(int64_t pos0, int n, int ring, long long* __restri
 __global__ void attn_kernel(const float* __restrict__ Q, const __half* __restrict__ Kr, const __half* __restrict__ Vr,
                             const long long* __restrict__ kv_pos, const float* __restrict__ Kb,
                             const float* __restrict__ Vb, int rows, int n_head, int n_kv, int64_t n_past, int ring,
-                            int window, float scale, float* __restrict__ out) {
+                            int window, float scale, float* __restrict__ out, int causal = 0) {
     extern __shared__ float sc[];
     __shared__ float qs[kHeadDim];
     __shared__ float red[32];
@@ -353,6 +353,7 @@ __global__ void attn_kernel(const float* __restrict__ Q, const __half* __restric
         } else {
             const float* kb = Kb + (size_t) (k - nc) * kvd + (size_t) kvh * kHeadDim;
             for (int e = lane; e < kHeadDim; e += 32) acc += qs[e] * kb[e];
+            if (causal && k - nc > i) ok = false;   // a later row of the block
         }
         acc = warp_sum(acc);
         if (lane == 0) sc[k] = ok ? acc * scale : -INFINITY;
@@ -431,7 +432,8 @@ __global__ void __launch_bounds__(256) attn_split_kernel(const float* __restrict
                                                          int rows, int n_head, int n_kv, int64_t n_past, int ring,
                                                          int window, float scale, int per_split,
                                                          float* __restrict__ part,
-                                                         const DraftDyn* __restrict__ dyn = nullptr) {
+                                                         const DraftDyn* __restrict__ dyn = nullptr,
+                                                         int causal = 0) {
     const int ns = dyn != nullptr ? dyn->splits : (int) gridDim.y;
     if ((int) blockIdx.y >= ns) return;
     const int64_t np = dyn != nullptr ? dyn->n_past : n_past;
@@ -530,7 +532,8 @@ __global__ void __launch_bounds__(256) attn_split_kernel(const float* __restrict
             const int q = (t >> 4) + 16 * r;
             float sv = -INFINITY;
             // row i reads the context at or past its own window's start
-            if (q < nq && pos != -2 && (pos == -1 || pos >= np + q % rows - window + 1)) {
+            if (q < nq && pos != -2 && (pos == -1 || pos >= np + q % rows - window + 1) &&
+                !(causal && pos == -1 && kslot[j] > q % rows)) {
                 float a = 0.0f;
 #pragma unroll 8
                 for (int e = 0; e < kHeadDim; ++e) a += qs[q * (kHeadDim + 1) + e] * ks[j * (kHeadDim + 1) + e];
@@ -759,6 +762,12 @@ __device__ float tab_at(const uint8_t* tab, int type, int rank, int row, int e) 
 // the selector's greedy walk over the rows 0..n-1 (the block's mask rows 1..n): `rank` threads.  Row i's candidates
 // cand[i][0..k), their logits lg[i][..], its gate[i][0..rank); the predecessor of row 0 is the anchor, of row i the
 // pick of row i - 1.  tok[i] = the pick, conf[i] = its softmax probability among the row's k scores.
+// set_head_vocab: a candidate's head row -> its token id
+__global__ void map_ids_kernel(int* __restrict__ ids, int n, const int* __restrict__ vmap) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) ids[i] = vmap[ids[i]];
+}
+
 __global__ void walk_kernel(const int* __restrict__ cand, const float* __restrict__ lg, const float* __restrict__ gate,
                             int k, int rank, const uint8_t* __restrict__ prev_tab, const uint8_t* __restrict__ next_tab,
                             int tab_type, int anchor, int n, int* __restrict__ tok, float* __restrict__ conf,
@@ -823,6 +832,7 @@ struct GlmDflash::Impl {
     std::string path;
     // geometry (the GGUF's dflash.* keys)
     int E = 0, n_layer = 0, n_head = 0, n_kv = 0, n_ff = 0, block = 0, taps = 0, group = 0, rank = 0, top_k = 0;
+    int causal = 0;   // dflash.attention.causal: block row t reads the block's rows 0..t only (Qwen4's DFlash2)
     int window = 0, ring = 0, K = 0;   // K: target layers
     float eps = 1e-6f, rope_base = 10000.0f;
     int mask_tok = -1;
@@ -903,6 +913,8 @@ struct GlmDflash::Impl {
     bool head_timed = false;
     int cdyn = 0;                      // the conv projection's width: 2 x taps x E / group
     int V = 0;                         // the target's vocabulary (bind)
+    int Vh = 0;                        // set_head_vocab: the head's rows (a subset of the vocabulary), 0: all of it
+    const int* vmap = nullptr;         // set_head_vocab: row -> token id (device)
     struct HeadSplit {                 // split_head: the head's columns [c0, V) on the helper (lo == nullptr: none)
         const WSlot *lo = nullptr, *hi = nullptr;
         int c0 = 0, dev = -1, rows = 0;
@@ -1045,10 +1057,10 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
     m.rope_base = (float) num("rope.freq_base", 10000.0);
     const int head_dim = (int) num("attention.key_length", m.n_head > 0 ? m.E / m.n_head : 0);
     const int vdim = (int) num("attention.value_length", head_dim);
-    if (const auto* c = G.get("dflash.attention.causal"); c != nullptr && c->is_num() && c->u != 0) {
-        err = "glm dflash: " + path + " asks for causal block attention (this drafter attends non-causally)";
-        return false;
-    }
+    // causal block attention (RadixArk's Qwen4-35B-A3B DFlash2): row t of the block reads the block's rows 0..t;
+    // GLM's drafts attend over the whole block.  MAYA_DFLASH_CAUSAL=0 / 1 overrides the file (A/B)
+    if (const auto* c = G.get("dflash.attention.causal"); c != nullptr && c->is_num() && c->u != 0) m.causal = 1;
+    if (const char* v = getenv("MAYA_DFLASH_CAUSAL"); v != nullptr && v[0] != '\0') m.causal = std::atoi(v) != 0;
     if (const auto* tlv = G.get("dflash.target_layers"); tlv != nullptr && tlv->type == maya::MetaType::ARRAY)
         for (const auto& it : tlv->items) m.tl.push_back((int) it.num());
     if (const auto* mt = G.get("tokenizer.ggml.mask_token_id"); mt != nullptr && mt->is_num()) m.mask_tok = (int) mt->u;
@@ -1290,6 +1302,16 @@ bool GlmDflash::bind(int target_embd, int target_vocab, int target_layers, std::
 }
 
 int GlmDflash::ring_size() const { return d_->ring; }
+void GlmDflash::set_head_vocab(const int* ids, int n) {
+    d_->vmap = n > 0 ? ids : nullptr;
+    d_->Vh = n > 0 ? n : 0;
+#if !defined(MAYA_USE_HIP)
+    for (auto& g : d_->graphs)   // (captured with the old head)
+        for (auto& e : g.exec)
+            if (e) cudaGraphExecDestroy(e);
+    d_->graphs.clear();
+#endif
+}
 bool GlmDflash::stage_on_device() const { return dflash_gpu_stage(); }
 size_t GlmDflash::stage_pitch() const { return (size_t) d_->K * d_->E * sizeof(float); }
 
@@ -1513,18 +1535,19 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
     // head geometry and MMA/dp4a decision computed upfront so CUDA graph capture knows (hsplit, timed, jh.approx)
     const int n = B - 1;
     Impl::HeadSplit& hs = m.hs;
-    const int slice = (m.V + kTopKSlices - 1) / kTopKSlices;
+    const int HV = m.vmap != nullptr ? m.Vh : m.V;   // the head's rows (set_head_vocab)
+    const int slice = (HV + kTopKSlices - 1) / kTopKSlices;
     const int s_lo = hs.lo != nullptr ? hs.c0 / slice : 0, s_hi = kTopKSlices - s_lo;
     const size_t cand_n = (size_t) n * s_hi * m.top_k;
-    const bool hsplit = hs.lo != nullptr && n <= hs.rows && hs.c0 % slice == 0 && s_lo > 0 && s_lo < kTopKSlices &&
+    const bool hsplit = m.vmap == nullptr && hs.lo != nullptr && n <= hs.rows && hs.c0 % slice == 0 && s_lo > 0 && s_lo < kTopKSlices &&
                         cand_n * (sizeof(int) + sizeof(float)) <= hs.cand_bytes;
-    gf::MvJob jh{hsplit ? hs.lo->q : head.q, m.xq, m.x, m.logits, nullptr, 1.0f, head.type, E, hsplit ? hs.c0 : m.V};
+    gf::MvJob jh{hsplit ? hs.lo->q : head.q, m.xq, m.x, m.logits, nullptr, 1.0f, head.type, E, hsplit ? hs.c0 : HV};
     if (head.type == 0) jh.w = head.f32;
     jh.ncol = n;
     m.head_type = head.type;
     jh.xq_cstride = (int64_t) m.q8(E);
     jh.xf_cstride = E;
-    jh.y_cstride = m.V;
+    jh.y_cstride = HV;
     // the head's several columns on the tensor cores (MvJob::approx) or the dp4a kernel, whichever this device runs
     // faster: the first drafts of a full block alternate the two and time the head with events (read after the
     // draft's own sync), the median of kHeadSamples each decides (a Q8_0 head at 7 columns: RTX 3090 2.3 against
@@ -1598,7 +1621,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
             const size_t lay = (size_t) il * m.ring * kvd;
             attn_split_kernel<<<dim3(m.n_kv, dyn != nullptr ? kAttnSplits : splits), 256, 0, s>>>(
                 m.q, m.Kr + lay, m.Vr + lay, m.kv_pos, m.kb, m.vb, B, m.n_head, m.n_kv, n_past, m.ring, m.window,
-                scale, per_split, m.attn_part, dyn);
+                scale, per_split, m.attn_part, dyn, m.causal);
             const bool need_o_xf = xf_for(Ly.o.type, m.a) != nullptr;
             attn_merge_kernel<<<dim3(m.n_head, B), kHeadDim, 0, s>>>(
                 m.attn_part, splits, B, m.n_head, m.n_kv, need_o_xf ? m.a : nullptr, (BlkQ8_1*) m.aq, dyn);
@@ -1631,9 +1654,11 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
                 return false;
             }
             topk_part_kernel<<<dim3(kTopKSlices, n), 256, (size_t) slice * sizeof(float), s>>>(
-                m.logits, m.V, m.top_k, slice, m.part_id, m.part_lg, kTopKSlices, 0);
+                m.logits, HV, m.top_k, slice, m.part_id, m.part_lg, kTopKSlices, 0);
             topk_merge_kernel<<<n, 32, (size_t) kTopKSlices * m.top_k * (sizeof(float) + sizeof(int)), s>>>(
                 m.part_id, m.part_lg, m.top_k, m.sel_id, m.sel_lg);
+            if (m.vmap != nullptr)
+                map_ids_kernel<<<(n * m.top_k + 127) / 128, 128, 0, s>>>(m.sel_id, n * m.top_k, m.vmap);
             walk_kernel<<<1, m.rank, 0, s>>>(m.sel_id, m.sel_lg, m.sg, m.top_k, m.rank, m.sel_prev, m.sel_next,
                                              m.sel_type, anchor, n, m.tok, m.conf, dyn);
             cudaMemcpyAsync(m.tok_h, m.tok, (size_t) n * sizeof(int), cudaMemcpyDeviceToHost, s);
@@ -1758,7 +1783,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         if (split) {
             attn_split_kernel<<<dim3(m.n_kv, splits), 256, 0, s>>>(m.q, m.Kr + lay, m.Vr + lay, m.kv_pos, m.kb, m.vb,
                                                                   B, m.n_head, m.n_kv, n_past, m.ring, m.window, scale,
-                                                                  per_split, m.attn_part);
+                                                                  per_split, m.attn_part, nullptr, m.causal);
             const bool need_o_xf = xf_for(Ly.o.type, m.a) != nullptr;
             attn_merge_kernel<<<dim3(m.n_head, B), kHeadDim, 0, s>>>(
                 m.attn_part, splits, B, m.n_head, m.n_kv, (!fused || need_o_xf) ? m.a : nullptr,
@@ -1770,7 +1795,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         } else {
             attn_kernel<<<dim3(m.n_head, B), kHeadDim, smem, s>>>(m.q, m.Kr + lay, m.Vr + lay, m.kv_pos, m.kb, m.vb,
                                                                   B, m.n_head, m.n_kv, n_past, m.ring, m.window, scale,
-                                                                  m.a);
+                                                                  m.a, m.causal);
             if (il == 0) dump("a0", m.a, (size_t) B * qd, s);
             gf::quantize_q8_1(m.a, m.aq, B * qd, s);
         }
@@ -1861,7 +1886,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         return false;
     }
     topk_part_kernel<<<dim3(hsplit ? s_lo : kTopKSlices, n), 256, (size_t) slice * sizeof(float), s>>>(
-        m.logits, m.V, m.top_k, slice, m.part_id, m.part_lg, kTopKSlices, 0);
+        m.logits, HV, m.top_k, slice, m.part_id, m.part_lg, kTopKSlices, 0);
     if (hsplit) {   // the helper's slices' candidates beside this half's (rows kTopKSlices x top_k apart)
         const int* cid = (const int*) hs.cand_h;
         const float* cv = (const float*) (cid + cand_n);
@@ -1874,6 +1899,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
     }
     topk_merge_kernel<<<n, 32, (size_t) kTopKSlices * m.top_k * (sizeof(float) + sizeof(int)), s>>>(
         m.part_id, m.part_lg, m.top_k, m.sel_id, m.sel_lg);
+    if (m.vmap != nullptr) map_ids_kernel<<<(n * m.top_k + 127) / 128, 128, 0, s>>>(m.sel_id, n * m.top_k, m.vmap);
     walk_kernel<<<1, m.rank, 0, s>>>(m.sel_id, m.sel_lg, m.sg, m.top_k, m.rank, m.sel_prev, m.sel_next, m.sel_type,
                                      anchor, n, m.tok, m.conf);
     cudaMemcpyAsync(m.tok_h, m.tok, (size_t) n * sizeof(int), cudaMemcpyDeviceToHost, s);

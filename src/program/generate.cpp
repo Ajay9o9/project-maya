@@ -50,6 +50,7 @@
 #include "maya/prefill/failure.hpp"
 #include "maya/core/native_dense.hpp"
 #include "maya/core/glm_model.hpp"
+#include "qwen4_dflash.hpp"
 #include "maya/core/mtp_rows.hpp"
 #include "maya/core/split_groups.hpp"
 #include "maya/core/prefix_cut.hpp"
@@ -5767,6 +5768,25 @@ int main(int argc, char** argv) {
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts.
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
     maya::core::MtpDrafter mtp;
+    // --dflash (a DFlash2 GGUF made for the model, qwen4_dflash.hpp): it drafts instead of the MTP block
+    maya::program::Qwen4Dflash qdf;
+    if (!o.dflash.empty()) {
+        if (!native_pack || last_st != nullptr || o.spec < 2) {
+            std::fprintf(stderr, "maya generate: --dflash needs a native pack on one GPU and --spec T (T >= 2)\n");
+            return 2;
+        }
+        if (!o.mtp.empty()) {
+            std::fprintf(stderr, "maya generate: --dflash drafts instead of --mtp: the MTP block is not loaded\n");
+            o.mtp.clear();
+        }
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (!qdf.load(o.dflash, dev, err)) {
+            std::fprintf(stderr, "maya generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "maya generate: dflash drafter: %s\n", qdf.d().describe().c_str());
+    }
     if (!o.mtp.empty()) {
         if (o.spec < 2) {
             std::fprintf(stderr, "maya generate: --mtp is ignored without --spec T (T >= 2)\n");
@@ -6067,6 +6087,18 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "maya generate: experimental native Q5_K head, %llu bytes\n",
                      (unsigned long long) native_head.weight_bytes());
+    }
+    if (qdf.loaded()) {
+        // the draft head over the MTP pack's draft vocabulary (MAYA_DFLASH_VOCAB: another int32 id list)
+        const std::string dv = std::getenv("MAYA_DFLASH_VOCAB") ? std::string(std::getenv("MAYA_DFLASH_VOCAB"))
+                                                                  : o.pack + "/mtp/draft_vocab.bin";
+        if (!qdf.bind((int) g.n_embd, (int) n_vocab, (int) g.n_layers, native_head, native_embed, err) ||
+            !qdf.use_draft_vocab(dv, native_head, err)) {
+            std::fprintf(stderr, "maya generate: %s\n", err.c_str());
+            return 1;
+        }
+        if (qdf.head_rows() > 0)
+            std::fprintf(stderr, "maya generate: dflash draft head over %d tokens (%s)\n", qdf.head_rows(), dv.c_str());
     }
     std::vector<float> logits((size_t) n_vocab);
     float* d_logits = nullptr;
@@ -7236,9 +7268,9 @@ int main(int argc, char** argv) {
         return 0;
     };
     if (o.serve) {
-        if (o.spec < 2 || o.mtp.empty() || o.prefill_chunk <= 0 ||
+        if (o.spec < 2 || (o.mtp.empty() && !qdf.loaded()) || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
-            std::fprintf(stderr, "maya serve: needs --spec T, --mtp DIR and --prefill CHUNK (and a fillable "
+            std::fprintf(stderr, "maya serve: needs --spec T, --mtp DIR (or --dflash GGUF) and --prefill CHUNK (and a fillable "
                                  "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");
             return 2;
         }
@@ -7387,6 +7419,7 @@ int main(int argc, char** argv) {
         }
         ver.set_all_resident((g_all_experts_resident || !g_zero_copy_aliases.empty()) && [] { const char* v = std::getenv("MAYA_ALL_RESIDENT");
                                                              return v == nullptr || std::atoi(v) != 0; }());
+        if (qdf.loaded()) ver.set_taps(qdf.tap_layers());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err) ||
             !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "maya serve: %s\n", err.c_str());
@@ -7420,6 +7453,10 @@ int main(int argc, char** argv) {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs, req_imgs;
         bool live_ok = false;
+        // --dflash: the tokens whose rows the drafter's context holds (the last request's), and the first prompt
+        // position the batched prompt path stages for it (the prompt's last ring positions)
+        std::vector<int32_t> df_seq;
+        int64_t df_from = 0;
         std::vector<ConvCheckpoint> checks;
         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
         bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
@@ -7484,8 +7521,10 @@ int main(int argc, char** argv) {
             std::vector<int32_t> nxt((size_t) T);
             for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
             // E-9: batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
-            const bool batched = !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
-            if (!e.empty() || (!batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+            if (!o.mtp.empty()) {   // (--dflash: no MTP block loaded)
+                const bool batched = !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
+                if (!e.empty() || (!batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+            }
             // progress for the server window: PP <position reached> <prompt tokens> <ms> <fresh tokens/s>
             const int64_t done = p0 + T;
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
@@ -7515,6 +7554,12 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        if (qdf.loaded()) {   // the drafter's context from the batched prompt path (one GPU: --dflash checks it)
+            sp.tap_layers = qdf.tap_layers();
+            sp.tap = [&qdf, &df_from](int k, const float* rows, int64_t T, int64_t p0, void* st, std::string& e) {
+                return qdf.stage(k, rows, qdf.e(), T, p0, (cudaStream_t) st, df_from, e);
+            };
+        }
         if (multi_gpu) {   // the batched prompt is reported by its last stage (the drafter's rows are there)
             stages.back()->sp.on_chunk = std::move(sp.on_chunk);
             sp.on_chunk = nullptr;
@@ -8239,6 +8284,16 @@ int main(int argc, char** argv) {
             tr("request", n, geni ? 1 : 0);
             mtp.set_prompt_len(n);
             const int64_t read_from = reread_to > 0 ? 0 : resume;
+            if (qdf.loaded()) {
+                // the drafter's context keeps the positions this prompt shares with the tokens it holds (and the
+                // session restored): the rest is read again
+                int64_t k = 0;
+                const int64_t m = std::min<int64_t>((int64_t) df_seq.size(), n);
+                while (k < m && (int32_t) ids[(size_t) k] == df_seq[(size_t) k]) ++k;
+                qdf.reset(std::min(k, read_from));
+                df_from = std::max<int64_t>(0, n - 1 - qdf.d().ring_size());
+                df_seq.clear();
+            }
             pp_total = n;
             pp_from = read_from;
             pp_t0 = r0;
@@ -8289,7 +8344,10 @@ int main(int argc, char** argv) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         return false;
                     }
-                    if (!ver.commit(T, e) || !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e)) return false;
+                    if (!ver.commit(T, e) || (!o.mtp.empty() && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e)))
+                        return false;
+                    if (qdf.loaded() && !qdf.stage_window(ver.taps(), ver.tap_stride_rows(), T, q, qdf.stream(), e))
+                        return false;
                     q += T;
                 }
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
@@ -8504,6 +8562,17 @@ int main(int argc, char** argv) {
             std::vector<int32_t> drafts((size_t) S, 0), window((size_t) S), outv((size_t) S);
             std::vector<float> dprob((size_t) S, 0.0f);
             std::vector<int32_t> sbuf((size_t) S, 0);
+            // --dflash: the block drafted after each window (MAYA_DFLASH_NMAX / MAYA_DFLASH_PMIN as in generate)
+            std::vector<int32_t> dd;
+            std::vector<float> dconf;
+            bool df_synced = false;
+            const int df_nmax = !qdf.loaded() ? 0 : std::max(1, std::min({S - 1, qdf.block() - 1,
+                std::getenv("MAYA_DFLASH_NMAX") ? std::atoi(std::getenv("MAYA_DFLASH_NMAX")) : 1 << 20}));
+            const float df_pmin = std::getenv("MAYA_DFLASH_PMIN") ? (float) std::atof(std::getenv("MAYA_DFLASH_PMIN")) : 0.0f;
+        // the drafts a window checks: while the product of their confidences stays at MAYA_DFLASH_CUM, at least
+        // MAYA_DFLASH_MIN of them
+        const float df_cum = std::getenv("MAYA_DFLASH_CUM") ? (float) std::atof(std::getenv("MAYA_DFLASH_CUM")) : 0.5f;
+        const int df_nmin = std::getenv("MAYA_DFLASH_MIN") ? std::atoi(std::getenv("MAYA_DFLASH_MIN")) : 1;
             if (o.suffix_draft > 0) {
                 sfx.reset();
                 for (int64_t t : ids) sfx.append((int32_t) t);
@@ -8557,12 +8626,13 @@ int main(int argc, char** argv) {
                     T = 1;
                     while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
                 }
+                if (qdf.loaded()) T = 1 + (int) dd.size();
                 if (first_window || force_end) T = 1;
                 // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                 // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
                 bool from_sfx = false;
                 int sfx_match = 0;
-                if (o.suffix_draft > 0 && !first_window && !force_end) {
+                if (o.suffix_draft > 0 && !first_window && !force_end && !qdf.loaded()) {
                     const int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
                     if (k > 0 && sbuf[0] == drafts[0]) {
@@ -8574,7 +8644,8 @@ int main(int argc, char** argv) {
                 const Clock::time_point round0 = Clock::now();
                 if (p + T > o.max_context) break;
                 window[0] = x;
-                for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf[(size_t) i - 1] : drafts[(size_t) i - 1];
+                for (int i = 1; i < T; ++i)
+                    window[(size_t) i] = from_sfx ? sbuf[(size_t) i - 1] : qdf.loaded() ? dd[(size_t) i - 1] : drafts[(size_t) i - 1];
                 drive.d.layers = 0;
                 drive.d.experts = 0;
                 drive.d.failed = false;
@@ -8683,8 +8754,28 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();
-                const bool drafted = eos || produced_n >= max_new ||
-                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+                bool drafted = true;
+                if (qdf.loaded()) {
+                    // the kept rows into the drafter's context (at the end of a turn too: the next turn goes on from
+                    // them), then its block after the last kept token
+                    if (!df_synced) {   // (the prompt's rows were staged on the prompt path's stream)
+                        cudaDeviceSynchronize();
+                        df_synced = true;
+                    }
+                    drafted = qdf.stage_window(ver.taps(), ver.tap_stride_rows(), a + 1, p, qdf.stream(), err) &&
+                              qdf.inject(0, p + a + 1, err);
+                    dd.clear();
+                    if (drafted && !eos && produced_n < max_new) {
+                        drafted = qdf.draft(outv[(size_t) a], p + a + 1, df_nmax, df_pmin, dd, &dconf, err);
+                        if ((int64_t) dd.size() > df_nmax) dd.resize((size_t) df_nmax);
+                        maya::program::Qwen4Dflash::cut(dd, dconf, df_cum, df_nmin);
+                        if (p + a + 2 + (int64_t) dd.size() > o.max_context)
+                            dd.resize((size_t) std::max<int64_t>(0, o.max_context - (p + a + 2)));
+                    }
+                } else {
+                    drafted = eos || produced_n >= max_new ||
+                              mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+                }
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -8767,6 +8858,7 @@ int main(int argc, char** argv) {
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
                 // (the checkpoints taken while reading it are still good)
+                if (qdf.loaded()) df_seq = consumed;
                 live.swap(consumed);
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
                 live_ok = o.prompt_cache > 0;
@@ -9009,6 +9101,13 @@ int main(int argc, char** argv) {
                     }
                 }
                 return !mtp_chunk || mtp_chunk(R_rows, T, p0, e);
+            };
+        }
+        if (qdf.loaded()) {   // the drafter's context: the prompt's last ring positions
+            prefill.tap_layers = qdf.tap_layers();
+            const int64_t from = std::max<int64_t>(0, n_batched - qdf.d().ring_size());
+            prefill.tap = [&qdf, from](int k, const float* rows, int64_t T, int64_t p0, void* st, std::string& e) {
+                return qdf.stage(k, rows, qdf.e(), T, p0, (cudaStream_t) st, from, e);
             };
         }
         const Clock::time_point tp0 = Clock::now();
@@ -9304,6 +9403,7 @@ int main(int argc, char** argv) {
         }
         ver.set_all_resident((g_all_experts_resident || !g_zero_copy_aliases.empty()) && [] { const char* v = std::getenv("MAYA_ALL_RESIDENT");
                                                              return v == nullptr || std::atoi(v) != 0; }());
+        if (qdf.loaded()) ver.set_taps(qdf.tap_layers());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
@@ -9465,6 +9565,27 @@ int main(int argc, char** argv) {
             for (int64_t t : o.tokens) sfx.append((int32_t) t);
             for (int64_t t : produced) sfx.append((int32_t) t);
         }
+        // --dflash: the drafter's block after each window (qwen4_dflash.hpp); MAYA_DFLASH_PMIN: the selector's
+        // confidence cut (default 0: the whole block), MAYA_DFLASH_NMAX: drafts at most
+        std::vector<int32_t> dd;
+        std::vector<float> dconf;
+        double ms_dflash = 0;
+        bool df_synced = false;
+        const int df_nmax = !qdf.loaded() ? 0 : std::max(1, std::min({o.spec - 1, qdf.block() - 1,
+            std::getenv("MAYA_DFLASH_NMAX") ? std::atoi(std::getenv("MAYA_DFLASH_NMAX")) : 1 << 20}));
+        const float df_pmin = std::getenv("MAYA_DFLASH_PMIN") ? (float) std::atof(std::getenv("MAYA_DFLASH_PMIN")) : 0.0f;
+        // the drafts a window checks: while the product of their confidences stays at MAYA_DFLASH_CUM, at least
+        // MAYA_DFLASH_MIN of them
+        const float df_cum = std::getenv("MAYA_DFLASH_CUM") ? (float) std::atof(std::getenv("MAYA_DFLASH_CUM")) : 0.5f;
+        const int df_nmin = std::getenv("MAYA_DFLASH_MIN") ? std::atoi(std::getenv("MAYA_DFLASH_MIN")) : 1;
+        // MAYA_DFLASH_STATS=<file>: a line a round - the window, the drafts kept, the round's ms, the drafts' confidences
+        static FILE* df_stats = [] {
+            const char* f = std::getenv("MAYA_DFLASH_STATS");
+            return f != nullptr && f[0] ? std::fopen(f, "a") : nullptr;
+        }();
+        std::vector<float> dconf_used;
+        double df_round_ms = 0;
+        int df_last_T = 0, df_last_a = 0;
         const double pool_ms0 = drive.cpu_ms;
         const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
         while ((int64_t) produced.size() < o.max_new) {
@@ -9474,10 +9595,11 @@ int main(int argc, char** argv) {
                 T = 1;
                 while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
             }
+            if (qdf.loaded()) T = 1 + (int) dd.size();
             if (first_window) T = 1;
             bool from_sfx = false;
             int sfx_match = 0;
-            if (o.suffix_draft > 0 && !first_window) {
+            if (o.suffix_draft > 0 && !first_window && !qdf.loaded()) {
                 const int k = sfx.propose(o.spec - 1, sbuf.data());
                 sfx_match = sfx.last_match();
                 if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
@@ -9494,7 +9616,8 @@ int main(int argc, char** argv) {
             window[0] = x;
             for (int i = 1; i < T; ++i) {
                 const size_t at = produced.size() - 1 + (size_t) i;
-                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : use_mtp ? drafts[(size_t) i - 1]
+                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : qdf.loaded() ? dd[(size_t) i - 1]
+                                                    : use_mtp ? drafts[(size_t) i - 1]
                                                     : at < oracle.size() ? (int32_t) oracle[at] : 0;
                 if (o.spec_corrupt > 0 && (++corrupt_counter % o.spec_corrupt) == 0) d = (d + 1) % (int32_t) n_vocab;
                 window[(size_t) i] = d;
@@ -9552,8 +9675,27 @@ int main(int argc, char** argv) {
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
-            const bool drafted = !use_mtp || (int64_t) produced.size() >= o.max_new ||
-                                 mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
+            bool drafted = true;
+            if (qdf.loaded()) {
+                // the kept rows into the drafter's context, then its block after the last kept token
+                const Clock::time_point td = Clock::now();
+                if (!df_synced) {   // (the prompt's rows were staged on the prefill's stream)
+                    cudaDeviceSynchronize();
+                    df_synced = true;
+                }
+                drafted = (int64_t) produced.size() >= o.max_new ||
+                          (qdf.stage_window(ver.taps(), ver.tap_stride_rows(), a + 1, p, qdf.stream(), err) &&
+                           qdf.inject(0, p + a + 1, err) &&
+                           qdf.draft(outv[(size_t) a], p + a + 1, df_nmax, df_pmin, dd, &dconf, err));
+                if ((int64_t) dd.size() > df_nmax) dd.resize((size_t) df_nmax);
+                maya::program::Qwen4Dflash::cut(dd, dconf, df_cum, df_nmin);
+                if (p + a + 1 + 1 + (int64_t) dd.size() > o.max_context)
+                    dd.resize((size_t) std::max<int64_t>(0, o.max_context - (p + a + 2)));
+                ms_dflash += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
+            } else {
+                drafted = !use_mtp || (int64_t) produced.size() >= o.max_new ||
+                          mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
+            }
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
             if (!drafted) {
@@ -9565,6 +9707,12 @@ int main(int argc, char** argv) {
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
             if (timed_round) policy.observe(from_sfx, T, a, sfx_match, round_ms);
+            if (df_stats != nullptr && timed_round) {
+                std::fprintf(df_stats, "%d %d %.3f", T, a, round_ms);
+                for (int i = 0; i + 1 < T && i < (int) dconf_used.size(); ++i) std::fprintf(df_stats, " %.4f", dconf_used[(size_t) i]);
+                std::fprintf(df_stats, "\n");
+            }
+            dconf_used = dconf;
             if (rounds % 64 == 0)
                 std::fprintf(stderr, "maya generate: position %lld, %lld tokens, %lld rounds\n", (long long) p,
                              (long long) produced.size(), (long long) rounds);
@@ -9575,6 +9723,13 @@ int main(int argc, char** argv) {
                     rounds > 0 ? (double) (drafts_ok + rounds) / (double) rounds : 0.0);
         if (const std::string pr = ver.profile_report(); !pr.empty())   // MAYA_VERIFY_PROFILE=1: the window's GPU stages
             std::printf("%-24s%s\n", "verify GPU stages ms", pr.c_str());
+        if (qdf.loaded()) {
+            std::printf("%-24s %.3f ms/round drafting (%lld rounds), up to %d drafts\n", "dflash",
+                        rounds > 0 ? ms_dflash / (double) rounds : 0.0, (long long) rounds, df_nmax);
+            std::printf("%-24s", "accepted per round");
+            for (size_t i = 0; i < accepted_hist.size(); ++i) std::printf(" %zu:%lld", i, (long long) accepted_hist[i]);
+            std::printf("\n");
+        }
         if (o.spec_min_p > 0.0) {
             std::printf("%-24s", "window sizes");
             for (size_t i = 1; i < window_hist.size(); ++i) std::printf(" T%zu:%lld", i, (long long) window_hist[i]);

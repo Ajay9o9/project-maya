@@ -50,6 +50,8 @@ public:
     void gather_one(int64_t token, float* out, void* stream) const;
     uint64_t bytes() const { return bytes_; }
     int type() const { return type_; }
+    /// The GGUF blocks in host memory (a row: ggml_row_size(type, n_embd) bytes) - the DFlash drafter's rows.
+    const void* host_data() const { return host_; }
 
 private:
     void* host_ = nullptr;

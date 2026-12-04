@@ -60,7 +60,10 @@ public:
     /// position p.  staged(p, k) records that the copy was queued (any thread).
     float* stage_row(int64_t p, int k) const;
     size_t stage_pitch() const;                    // bytes from a position's row of layer k to the next position's
-    int ring_size() const;                         // the staging's and the ring's positions (p goes to p % ring)
+    int ring_size() const;
+    /// The head passed to draft() holds only these n rows of the vocabulary (device token ids, ascending; a draft
+    /// vocabulary): a candidate's row maps back to its token through `ids`.  Before the first draft.
+    void set_head_vocab(const int* ids, int n);                         // the staging's and the ring's positions (p goes to p % ring)
     bool stage_on_device() const;
     void staged(int64_t p, int k);
     /// Positions [lo, hi) - staged, their passes done - into the K/V ring (on `s`, the drafter's device's stream).

@@ -143,8 +143,16 @@ public:
     /// group at the host copy and the grouped kernels read it over PCIe - no doorbell, no host plan, no CPU share.
     bool set_host_aliases(const std::vector<unsigned long long>& aliases, std::string& err);
     std::string profile_report();
+    /// DFlash taps: these layers' attention input (the hyper-connection read's mixed row, the stream the layer's
+    /// attention reads) for every window row, written by the window's graph into a device buffer [k][max_t][n_embd]
+    /// (k: the list's order).  Before init.
+    void set_taps(const std::vector<int>& layers) { tap_layers_ = layers; }
+    const float* taps() const { return taps_; }
+    int tap_stride_rows() const { return max_t_; }
 
 private:
+    std::vector<int> tap_layers_;   ///< set_taps
+    float* taps_ = nullptr;          ///< [tap_layers_.size()][max_t_][n_embd], in the device arena
     bool capture(int T, std::string& err);
     maya::kernels::SamplerParams sampling_ = [] {
         maya::kernels::SamplerParams s;

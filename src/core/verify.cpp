@@ -284,6 +284,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         argmax_scratch_ = b.take<uint8_t>(maya::kernels::argmax_rows_scratch_bytes((int) T));
         hist_snap_ = b.take<float>(T * HS);
+        taps_ = tap_layers_.empty() ? nullptr : b.take<float>((uint64_t) tap_layers_.size() * T * N);
     };
     Bump count;
     carve(count);
@@ -509,6 +510,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
         gr_read_group(0, pending, inj2_, inj_);
+        // DFlash taps: this layer's attention input rows, for the drafter's context (set_taps)
+        for (size_t k = 0; k < tap_layers_.size(); ++k)
+            if (tap_layers_[k] == l &&
+                cudaMemcpyAsync(taps_ + ((size_t) k * max_t_ + tb) * N, mixed_ + (size_t) tb * N,
+                                (size_t) n * N * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                err = "verify: the DFlash tap copy";
+                return false;
+            }
         stamp(l, 1, grp);
         float* xm = mixed_ + tb * N;
         try {
