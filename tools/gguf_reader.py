@@ -108,6 +108,46 @@ class GGUFFile:
         pos = fh.tell()
         self.header_end = pos   # (a shard of metadata alone may end here, inside the alignment padding)
         self._data_start = (pos + self.alignment - 1) // self.alignment * self.alignment
+        self._split_merged_qwen4exp()
+
+    # Qwen4 GGUFs (llama.cpp conversion/qwen4exp.py, ggml-org/llama.cpp#33626 - Qwen4-35B-A3B) write the matmuls that read
+    # one input as ONE weight [a | b] (llama.cpp's create_merged), the rows of a first.  Each part is listed as its own
+    # tensor - a whole-row byte range of the merged one - under the name the Qwen3.8 GGUFs use, and the merged one is
+    # dropped: the same split as the C++ reader (include/maya/artifact/gguf_reader.hpp split_merged_qwen4exp).
+    QWEN4_MERGES = (
+        (".hc_attn_down_inject.weight", ".hc_attn_down.weight", ".hc_attn_inject.weight", "hc"),
+        (".hc_ffn_down_inject.weight", ".hc_ffn_down.weight", ".hc_ffn_inject.weight", "hc"),
+        (".attn_qkv_gate.weight", ".attn_qkv.weight", ".attn_gate.weight", "value_dim"),
+        (".ssm_beta_alpha.weight", ".ssm_beta.weight", ".ssm_alpha.weight", "half"),
+    )
+
+    def _split_merged_qwen4exp(self) -> None:
+        if self.metadata.get("general.architecture") != "qwen4exp":
+            return
+        hc = int(self.metadata.get("qwen4exp.hyper_connection.count", 0))
+        value_dim = int(self.metadata.get("qwen4exp.ssm.inner_size", 0))
+        names = {t.name for t in self.tensors}
+        out: list[TensorInfo] = []
+        for t in self.tensors:
+            m = next((m for m in self.QWEN4_MERGES if t.name.endswith(m[0]) and len(t.name) > len(m[0])), None)
+            if m is None:
+                out.append(t)
+                continue
+            if len(t.shape) != 2:
+                raise ValueError(f"{self.path.name}: merged tensor {t.name} is not 2-D")
+            rows = t.shape[1]
+            nb = {"hc": hc, "value_dim": value_dim, "half": rows // 2}[m[3]]
+            geom = BLOCK_GEOMETRY.get(t.type_name)
+            if not nb or nb >= rows or (m[3] == "half" and rows % 2) or geom is None or t.shape[0] % geom[0]:
+                raise ValueError(f"{self.path.name}: cannot split merged tensor {t.name} ({rows} rows, second part {nb})")
+            row_bytes = t.shape[0] // geom[0] * geom[1]
+            stem = t.name[: -len(m[0])]
+            a, b = stem + m[1], stem + m[2]
+            if a in names or b in names:
+                raise ValueError(f"{self.path.name}: {t.name} and a separate {a if a in names else b} both present")
+            out.append(TensorInfo(a, [t.shape[0], rows - nb], t.type_id, t.type_name, t.offset))
+            out.append(TensorInfo(b, [t.shape[0], nb], t.type_id, t.type_name, t.offset + (rows - nb) * row_bytes))
+        self.tensors = out
 
     def _str(self, fh) -> str:
         (n,) = struct.unpack("<Q", fh.read(8))

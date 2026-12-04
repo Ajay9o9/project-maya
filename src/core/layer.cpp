@@ -1157,7 +1157,7 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
             gr_write(bb.R, bb.block_out, bb.inject2, gs0, bb.R, stream);
             pending_ffn = false;
         }
-        const int64_t hcd = maya::kernels::NG_HC_DIM;
+        const int64_t hcd = maya::kernels::ng_hc_dim();
         maya::kernels::PleOut po;
         // Exports must not alias the block's internal workspace. The previous diagnostic views used a
         // different layout inside that workspace: exporting gated values overwrote normalized values
@@ -1212,6 +1212,7 @@ st_begin(layer, 0, stream);
         fa.w_norm = (const float*) w_norm[0]->data; fa.w_down = (const uint16_t*) w_down[0]->data;
         fa.w_up = (const uint16_t*) w_up[0]->data; fa.w_inject = (const uint16_t*) w_inject[0]->data;
         fa.eps = RMS_EPS; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = bb.inject; fa.mixed = bb.mixed;
+        fa.n_embd = (int) g.n_embd; fa.hc_lr = (int) g.hc_lr;
         maya::kernels::fused_gr_read(fa, stream);
     } else {
     gr_read(R, (const float*) w_norm[0]->data, (const uint16_t*) w_down[0]->data,            (const uint16_t*) w_up[0]->data, (const uint16_t*) w_inject[0]->data, RMS_EPS, gs, bb.gr, bb.mixed,            bb.inject, stream);
@@ -1235,6 +1236,7 @@ st_begin(layer, 3, stream);
         fa.w_norm = (const float*) w_norm[1]->data; fa.w_down = (const uint16_t*) w_down[1]->data;
         fa.w_up = (const uint16_t*) w_up[1]->data; fa.w_inject = (const uint16_t*) w_inject[1]->data;
         fa.eps = RMS_EPS; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = bb.inject2; fa.mixed = bb.mixed;
+        fa.n_embd = (int) g.n_embd; fa.hc_lr = (int) g.hc_lr;
         maya::kernels::fused_gr_read(fa, stream);
     } else {
     gr_read(R, (const float*) w_norm[1]->data, (const uint16_t*) w_down[1]->data,            (const uint16_t*) w_up[1]->data, (const uint16_t*) w_inject[1]->data, RMS_EPS, gs, bb.gr, bb.mixed,            bb.inject, stream);
@@ -1260,7 +1262,7 @@ bool ple_issue_token(const PleRun& p, std::string& err) {
 bool ple_finish_token(const PleRun& p, void* stream, std::string& err) {
     if (!p.ready()) { err = "ple_finish_token: the PLE run is not ready"; return false; }
     if (!p.table->collect(p.emb_host, err)) { err = "ple_finish_token: " + err; return false; }
-    if (cudaMemcpyAsync(p.emb_dev, p.emb_host, (size_t) maya::kernels::NG_N_EMBD * sizeof(float),
+    if (cudaMemcpyAsync(p.emb_dev, p.emb_host, (size_t) maya::kernels::ng_n_embd() * sizeof(float),
                         cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess) {
         err = "ple_finish_token: the row upload failed";
         return false;
@@ -1275,7 +1277,7 @@ bool ple_stage_token(const PleRun& p, void* stream, std::string& err) {
 
 uint64_t ple_run_scratch_bytes() {
     // Internal workspace followed by a disjoint normalized export used for the next history row.
-    return maya::kernels::ple_block_scratch_bytes() + maya::kernels::NG_HC_DIM * sizeof(float);
+    return maya::kernels::ple_block_scratch_bytes() + maya::kernels::ng_hc_dim() * sizeof(float);
 }
 
 bool block_layer_post(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k,                      const MoEBuffers& mb, const BlockBuffers& bb, const float* parts, void* stream,                      std::string& err) {    const maya::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};

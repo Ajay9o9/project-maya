@@ -90,4 +90,9 @@ void round_f16(const float* x, float* y, int64_t n, void* stream);
 /// Expert blob -> FP16 (Q2_0 values are exact in FP16).
 void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 
+/// The model's geometry for every kernel here (Qwen3.8-Flash-Next's until set): n_embd, hc, hc_lr, the GDN v-heads and
+/// conv channels, the expert width, the query heads and the routed experts a token.  Once, before the first launch; on
+/// every device.
+bool set_geometry(int n_embd, int hc, int hc_lr, int v_heads, int conv_channels, int n_ff, int n_head, int k);
+
 }  // namespace maya::prefill

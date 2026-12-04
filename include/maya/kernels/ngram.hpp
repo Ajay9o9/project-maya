@@ -25,11 +25,17 @@
 #include <cstdint>
 #include <string>
 
+namespace maya { class GgufFile; }
+
 namespace maya::kernels {
 
-// ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) ----
-inline constexpr int NG_N_EMBD = 2560;          // n_embd
-inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input
+// ---- geometry ----
+// NG_N_EMBD, PLE_HEAD_DIM, NG_HC_DIM, PLE_ROW_BYTES and PLE_TABLE_ROWS are QWEN3.8-FLASH-NEXT'S artifact (confirmed
+// against docs/gguf-metadata.txt): the parity tools' oracle, and the upper bounds of fixed-size host buffers.  THE
+// ENGINE READS ple_geom() (below), set from the model file: Qwen4-35B-A3B's table is [128, 160003584] (n_embd 2048,
+// 16 heads of 128, ~10M rows a head), Qwen3.8-Flash-Next's [160, 320001536].
+inline constexpr int NG_N_EMBD = 2560;          // n_embd (Qwen3.8; the largest)
+inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input (Qwen3.8; the largest)
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
 inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
 inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
@@ -45,6 +51,23 @@ inline constexpr float NG_RMS_EPS = 1e-6f;
 // 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
 inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
 inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90
+inline constexpr int PLE_MAX_ROW_BYTES = PLE_ROW_BYTES;                  // the bound for a host row buffer
+
+/// The model's PLE geometry, process-wide: set once from the model file before the table opens or a graph is
+/// captured (ple_set_geom), Qwen3.8's by default.  Every row is IQ4_NL: head_dim / 32 blocks of 18 bytes.
+struct PleGeom {
+    int n_embd = NG_N_EMBD;       ///< = PLE_N_HEADS x head_dim: the gathered embedding's width
+    int head_dim = PLE_HEAD_DIM;  ///< one table row's values
+    int row_bytes = PLE_ROW_BYTES;
+    int hc_dim = NG_HC * NG_N_EMBD;
+};
+const PleGeom& ple_geom();
+inline int ng_n_embd() { return ple_geom().n_embd; }
+inline int ple_head_dim() { return ple_geom().head_dim; }
+inline int ple_row_bytes() { return ple_geom().row_bytes; }
+inline int ng_hc_dim() { return ple_geom().hc_dim; }
+/// n_embd must be PLE_N_HEADS rows of a whole number of 32-value IQ4_NL blocks, no wider than NG_N_EMBD.
+bool ple_set_geom(int n_embd, std::string& err);
 
 /// The artifact's own hash constants, transcribed from `docs/gguf-dump-shard1.txt`:
 ///
@@ -62,7 +85,13 @@ struct PleConsts {
     uint64_t vocab[PLE_N_HEADS];
     uint64_t offset[PLE_N_HEADS];
 };
+/// Qwen3.8-Flash-Next's constants, transcribed (the parity tools' oracle).
 PleConsts ple_artifact_consts();
+/// The model's own: `qwen4exp.ple.layer_multipliers`, `.head_vocab_sizes` and `.head_offsets` from its first GGUF
+/// shard (Qwen4-35B-A3B: ~10M rows a head).  The offsets are checked to be the running sum of the vocab sizes and
+/// the last head to end inside `table_rows` (0: not checked) - the two arrays are separate in the metadata, and a
+/// disagreement is refused rather than resolved.
+bool ple_consts_from_gguf(const maya::GgufFile& model, uint64_t table_rows, PleConsts& out, std::string& err);
 
 /// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
 ///

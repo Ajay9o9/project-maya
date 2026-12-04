@@ -892,7 +892,7 @@ ConvStateSizes conv_state_sizes(const maya::core::ModelGeometry& g) {
     z.gdn = (size_t) g.n_gdn_layers() *
             ((size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size +
              (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1)) * sizeof(float);
-    z.ple = (size_t) maya::kernels::NG_HIST * (size_t) maya::kernels::NG_HC_DIM * sizeof(float);
+    z.ple = (size_t) maya::kernels::NG_HIST * (size_t) maya::kernels::ng_hc_dim() * sizeof(float);
     z.tail = (size_t) (maya::kernels::qsa_real_shapes().idx_block - 1) * (size_t) g.idx_key_dim * sizeof(float);
     return z;
 }
@@ -4690,6 +4690,43 @@ static int glm_pack_generate(const Options& o) {
 
 }  // namespace
 
+// The qwen4exp geometry of the model file given to --native (every field from its own metadata:
+// maya::core::geometry_from_gguf), else the canonical Qwen3.8-Flash-Next defaults.  A GGUF of another
+// architecture keeps the defaults: the GLM check further down names the right runner for it.
+static maya::core::ModelGeometry file_geometry(const std::string& gguf_path) {
+    static std::string cached_path;
+    static maya::core::ModelGeometry cached;
+    if (gguf_path.empty()) return maya::core::ModelGeometry{};
+    if (gguf_path == cached_path) return cached;
+    maya::core::ModelGeometry g;
+    try {
+        maya::GgufFile f(gguf_path);
+        const maya::MetaValue* arch = f.get("general.architecture");
+        if (arch != nullptr && arch->type == maya::MetaType::STRING && arch->s == "qwen4exp") {
+            std::string err;
+            if (!maya::core::geometry_from_gguf(f, g, err)) {
+                std::fprintf(stderr, "maya generate: %s: %s\n", gguf_path.c_str(), err.c_str());
+                std::exit(1);
+            }
+            if (!maya::kernels::ple_set_geom((int) g.n_embd, err)) {
+                std::fprintf(stderr, "maya generate: %s: %s\n", gguf_path.c_str(), err.c_str());
+                std::exit(1);
+            }
+            std::fprintf(stderr, "maya generate: geometry from %s: n_embd %lld, %lld layers (QSA every %lld), "
+                                 "%lld experts x %lld, hc %lld x lr %lld, GDN %lld k / %lld v heads\n",
+                         gguf_path.c_str(), (long long) g.n_embd, (long long) g.n_layers, (long long) g.qsa_interval,
+                         (long long) g.n_expert, (long long) g.n_ff, (long long) g.hc, (long long) g.hc_lr,
+                         (long long) g.ssm_k_heads, (long long) g.ssm_v_heads);
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "maya generate: reading the geometry of %s: %s\n", gguf_path.c_str(), e.what());
+        std::exit(1);
+    }
+    cached_path = gguf_path;
+    cached = g;
+    return g;
+}
+
 int main(int argc, char** argv) {
     maya::platform::env_aliases();   // (MAYA_* settings under their older names too)
     {
@@ -5289,8 +5326,8 @@ int main(int argc, char** argv) {
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
     {
-        const maya::core::ModelGeometry g0;
-        if (!maya::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
+        const maya::core::ModelGeometry g0 = file_geometry(o.native_preset);
+        if (!maya::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err, g0.n_embd, g0.n_ff)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
         }
@@ -5342,7 +5379,7 @@ int main(int argc, char** argv) {
                                  "and --prefill CHUNK\n", o.pack.c_str());
             return 2;
         }
-        const maya::core::ModelGeometry g0;
+        const maya::core::ModelGeometry g0 = file_geometry(o.native_preset);
         if (!native_embed.load(shard_with(o.native_preset, "token_embd.weight"), g0.n_embd, 248320, err)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
@@ -5435,7 +5472,7 @@ int main(int argc, char** argv) {
         maya::kernels::mrope_table_set(d_mrope);
     }
     maya::kernels::ple_set_native_postops(o.native_ple_postops);
-    maya::core::ModelGeometry g;   // canonical defaults; the model file overrides the MoE shape below
+    maya::core::ModelGeometry g = file_geometry(o.native_preset);   // the model file's own geometry (canonical defaults without one)
     int64_t K = 10;
     if (!o.native_preset.empty()) {
         // a pruned variant (the Qwen Coder) ships fewer experts than the canonical 512x10; the model file
@@ -5546,7 +5583,7 @@ int main(int argc, char** argv) {
     // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // three buffers are the only allocation.
     maya::kernels::PleTable ple_table;
-    std::vector<float> ple_emb_host((size_t) maya::kernels::NG_N_EMBD);
+    std::vector<float> ple_emb_host((size_t) maya::kernels::ng_n_embd());
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
@@ -5593,14 +5630,30 @@ int main(int argc, char** argv) {
         ss.ple.w.norm_query = (const float*) wnq->data;
         ss.ple.w.norm_conv = (const float*) wnc->data;
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = maya::kernels::ple_artifact_consts();
+        // the n-gram hash's constants: the model file's own (qwen4exp.ple.*: Qwen4-35B-A3B's heads are ~10M rows,
+        // Qwen3.8's ~20M); without a model file (the canonical pack), Qwen3.8's transcribed ones
+        if (!o.native_preset.empty()) {
+            try {
+                maya::GgufFile model_gguf(o.native_preset);
+                if (!maya::kernels::ple_consts_from_gguf(model_gguf, ple_table.rows(), ss.ple.consts, err)) {
+                    std::fprintf(stderr, "maya generate: %s: %s\n", o.native_preset.c_str(), err.c_str());
+                    return 1;
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "maya generate: reading the PLE constants of %s: %s\n", o.native_preset.c_str(),
+                             e.what());
+                return 1;
+            }
+        } else {
+            ss.ple.consts = maya::kernels::ple_artifact_consts();
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
         ss.ple.prev = ss.ple_prev;
         ss.ple.hist = ss.ple_hist;
         ss.ple.emb_host = ple_emb_host.data();
-        if (cudaMalloc((void**) &ple_emb_dev, (size_t) maya::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+        if (cudaMalloc((void**) &ple_emb_dev, (size_t) maya::kernels::ng_n_embd() * 4) != cudaSuccess ||
             cudaMalloc((void**) &ple_scratch, maya::core::ple_run_scratch_bytes()) != cudaSuccess) {
             std::fprintf(stderr, "maya generate: the PLE buffers failed\n");
             return 1;
@@ -6049,6 +6102,14 @@ int main(int argc, char** argv) {
                     slots = keep;
                 }
             }
+        }
+        // never more slots than the model has routed experts (Qwen4-35B-A3B: 40 x 256 = 10240, every one of them fits a
+        // 48 GB card): the VRAM above that stays free for the prompt path and the verify window
+        const int64_t all_experts = g.n_layers * g.n_expert;
+        if (slots > all_experts) {
+            std::fprintf(stderr, "maya generate: expert cache auto: every expert fits (%lld of %lld slots)\n",
+                         (long long) all_experts, (long long) slots);
+            slots = all_experts;
         }
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         std::fprintf(stderr, "maya generate: expert cache auto: %.2f GiB free, %d MiB reserved -> %d slots\n",

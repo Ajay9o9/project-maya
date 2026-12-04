@@ -24,7 +24,7 @@
 
 namespace maya::ngram {
 
-inline constexpr uint32_t ROW_BYTES = 90;
+inline constexpr uint32_t ROW_BYTES = 90;   // Qwen3.8-Flash-Next's rows (160 IQ4_NL values); the default of open()
 inline constexpr uint32_t PAGE = 4096;
 
 struct ReaderStats {
@@ -56,8 +56,10 @@ public:
     /// validated GGUF parse (PleTable::open checks the table exactly fills the file from there).
     /// `io_thread` (default): a worker thread submits and reaps reads, so `issue` costs the caller no ReadFile
     /// calls. false: the caller's thread does it (A/B arm).
+    /// `row_bytes`: one row's bytes - IQ4_NL rows of the model's head_dim (90 for Qwen3.8's 160, 72 for Qwen4-35B-A3B's
+    /// 128); ROW_BYTES, Qwen3.8's, by default.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-              uint64_t cache_rows, std::string& err, bool io_thread = true);
+              uint64_t cache_rows, std::string& err, bool io_thread = true, uint32_t row_bytes = ROW_BYTES);
     void close();
     bool is_open() const;
 

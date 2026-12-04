@@ -14,6 +14,8 @@ namespace maya::kernels {
 
 /// ggml type ids handled here.
 bool iq_supported(int ggml_type) noexcept;
+/// What iq_embed_rows / iq_dequant_f32 / iq_dequant_f16 decode: iq_supported() plus Q5_0, Q4_K, Q5_K and Q6_K.
+bool iq_dequant_supported(int ggml_type) noexcept;
 /// Bytes of one row of `n` values of `ggml_type` (n a multiple of the type's block).
 size_t iq_row_bytes(int ggml_type, int64_t n) noexcept;
 

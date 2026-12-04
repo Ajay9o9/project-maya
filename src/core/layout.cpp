@@ -1,5 +1,6 @@
 // src/core/layout.cpp - the shape checks.  See the header for why this exists.
 #include "maya/core/layout.hpp"
+#include "maya/artifact/gguf_reader.hpp"
 
 #include <cstdio>
 
@@ -165,6 +166,52 @@ bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& er
                       (long long) n_qsa, (long long) n_gdn, (long long) g.n_qsa_layers(),
                       (long long) g.n_gdn_layers());
         err = buf;
+        return false;
+    }
+    return true;
+}
+
+bool geometry_from_gguf(const maya::GgufFile& gguf, ModelGeometry& g, std::string& err) {
+    const maya::MetaValue* arch = gguf.get("general.architecture");
+    if (arch == nullptr || arch->type != maya::MetaType::STRING || arch->s != "qwen4exp") {
+        err = "geometry: the model file is not qwen4exp (general.architecture '" +
+              std::string(arch != nullptr ? arch->s : "") + "')";
+        return false;
+    }
+    auto num = [&](const char* key, int64_t& field) {
+        const maya::MetaValue* v = gguf.get(std::string("qwen4exp.") + key);
+        if (v != nullptr && v->is_num()) field = (int64_t) v->num();
+    };
+    int64_t block_count = g.n_layers, nextn = 0;
+    num("block_count", block_count);
+    num("nextn_predict_layers", nextn);
+    g.n_layers = block_count - nextn;
+    num("embedding_length", g.n_embd);
+    num("full_attention_interval", g.qsa_interval);
+    num("ssm.state_size", g.ssm_state_size);
+    num("ssm.group_count", g.ssm_k_heads);
+    num("ssm.time_step_rank", g.ssm_v_heads);
+    num("ssm.conv_kernel", g.ssm_d_conv);
+    num("ssm.inner_size", g.ssm_value_dim);
+    num("attention.head_count", g.n_head);
+    num("attention.head_count_kv", g.n_head_kv);
+    num("attention.key_length", g.head_dim);
+    num("attention.indexer.head_count", g.idx_q_heads);
+    num("attention.indexer.key_length", g.idx_key_dim);
+    num("hyper_connection.count", g.hc);
+    num("hyper_connection.low_rank", g.hc_lr);
+    num("expert_count", g.n_expert);
+    num("expert_feed_forward_length", g.n_ff);
+    // derived, and checked rather than trusted: the conv runs over q, k (state x k-heads each) and v
+    g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
+    if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads) {
+        err = "geometry: ssm.inner_size " + std::to_string(g.ssm_value_dim) + " is not state_size x time_step_rank (" +
+              std::to_string(g.ssm_state_size) + " x " + std::to_string(g.ssm_v_heads) + ")";
+        return false;
+    }
+    if (g.n_layers <= 0 || g.qsa_interval <= 0 || g.n_layers % g.qsa_interval != 0) {
+        err = "geometry: " + std::to_string(g.n_layers) + " trunk layers are not whole groups of " +
+              std::to_string(g.qsa_interval) + " (every interval-th layer full attention)";
         return false;
     }
     return true;

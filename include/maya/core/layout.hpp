@@ -58,6 +58,17 @@ struct ModelGeometry {
     int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
 };
 
+}  // namespace maya::core
+namespace maya { class GgufFile; }
+namespace maya::core {
+
+/// Fill `g` from a qwen4exp GGUF's own metadata (`qwen4exp.*`), so one build runs every model of the family -
+/// Qwen3.8-Flash-Next (n_embd 2560, 48 layers, 512 x 640 experts) and Qwen4-35B-A3B (n_embd 2048, 40 layers,
+/// 256 x 512 experts) alike.  A key the file does not carry keeps the default above.  The NextN/MTP blocks
+/// (`nextn_predict_layers`) are not trunk layers: `n_layers = block_count - nextn_predict_layers`.  Returns false
+/// with `err` set when the file is not qwen4exp or a derived width does not add up.
+bool geometry_from_gguf(const maya::GgufFile& gguf, ModelGeometry& g, std::string& err);
+
 /// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and this is the first of the two.
 inline bool is_qsa_layer(const ModelGeometry& g, int64_t layer) {

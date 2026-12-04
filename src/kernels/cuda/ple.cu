@@ -43,9 +43,9 @@ bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
     return aa < bb ? bb - aa < a_bytes : aa - bb < b_bytes;
 }
 
-__global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized) {
+__global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized, int hc_dim) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
-    if (channel >= NG_HC_DIM) return;
+    if (channel >= hc_dim) return;
     float* column = history + (size_t) channel * NG_HIST;
     for (int row = 0; row + 1 < NG_HIST; ++row) column[row] = column[row + 1];
     column[NG_HIST - 1] = normalized[channel];
@@ -203,10 +203,12 @@ bool ple_native_postops_enabled() { return native_postops; }
 void ple_history_advance(float* hist, const float* normalized, void* stream) {
     if (hist == nullptr || normalized == nullptr)
         throw std::invalid_argument("ple_history_advance: null history or normalized input");
-    if (overlap(hist, (size_t) NG_HIST * NG_HC_DIM * sizeof(float),
-                normalized, (size_t) NG_HC_DIM * sizeof(float)))
+    const int hc_dim = ng_hc_dim();
+    if (overlap(hist, (size_t) NG_HIST * hc_dim * sizeof(float),
+                normalized, (size_t) hc_dim * sizeof(float)))
         throw std::invalid_argument("ple_history_advance: history and normalized input overlap");
-    history_advance_kernel<<<(NG_HC_DIM + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized);
+    history_advance_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized,
+                                                                                                    hc_dim);
     ck(cudaGetLastError(), "history advance launch");
 }
 
@@ -218,9 +220,9 @@ bool ple_block_available() {
 uint64_t ple_block_scratch_bytes() {
     // five hc_dim floats + n_embd + hc, then the Q8 activation image, then the BF16 embedding copy, each
     // 16-byte aligned because `d_scratch` is cast to `float*` and `d_act` to `uint8_t*` at those offsets.
-    const size_t f = (size_t) (5 * NG_HC_DIM + NG_N_EMBD + NG_HC) * sizeof(float);
-    const size_t q = (size_t) (NG_N_EMBD / 32) * 34;
-    const size_t e = (size_t) NG_N_EMBD * sizeof(uint16_t);
+    const size_t f = (size_t) (5 * ng_hc_dim() + ng_n_embd() + NG_HC) * sizeof(float);
+    const size_t q = (size_t) (ng_n_embd() / 32) * 34;
+    const size_t e = (size_t) ng_n_embd() * sizeof(uint16_t);
     return ((f + 15) & ~(size_t) 15) + ((q + 15) & ~(size_t) 15) + e + 256;
 }
 
@@ -232,8 +234,10 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
                        (w.key_native_type != 42 && w.key_native_type != 18 && w.key_native_type != 23)))
         throw std::invalid_argument("ple_block: native key requires Q2_0, IQ3_XXS or IQ4_XS weights, input/output, private scratch and explicit stream");
     if (emb == nullptr || hidden == nullptr || hist_rows == nullptr || out.result == nullptr) return;
-    const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
-    static_assert(NG_N_EMBD == 2560 && NG_HC_DIM == 10240, "native PLE key geometry changed");
+    const int n_embd = ng_n_embd(), hc = NG_HC, hc_dim = ng_hc_dim();   // the model's (ple_set_geom)
+    // the pinned postops kernel (native_ple_postops.cu) is compiled for Qwen3.8's 2560; another width takes the
+    // reference arithmetic below, which is ggml's own
+    const bool postops = native_postops && n_embd == NG_N_EMBD;
     const size_t float_bytes = (size_t) (5 * hc_dim + n_embd + hc) * sizeof(float);
     cudaStream_t st = (cudaStream_t) stream;
 
@@ -312,7 +316,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         quantize_q8_0(emb, d_act, n_embd, st);
         s2_gemv_q8(d_act, w.key_codes, w.key_scales, d_key, n_embd, hc_dim, 8, st);
     }
-    if (!native_postops) {
+    if (!postops) {
         gnorm_kernel<<<hc, THREADS, 0, st>>>(d_key, w.norm_key, d_key, n_embd, NG_RMS_EPS);
         gnorm_kernel<<<hc, THREADS, 0, st>>>(hidden, w.norm_query, d_query, n_embd, NG_RMS_EPS);
     }
@@ -327,7 +331,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     }
 
     const float* normalized_key = d_key;
-    if (native_postops) {
+    if (postops) {
         // The key norm has a distinct destination; temporary query storage can
         // be reused for normalized gated values after the gate consumes it.
         NativePlePostopsBuffers buffers{d_query,d_norm,d_gate,d_gated,d_norm,d_conv,out.result};

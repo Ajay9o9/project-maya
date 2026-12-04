@@ -15,8 +15,29 @@
 namespace maya::prefill {
 namespace {
 
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
-constexpr int S = 128, HK = 16, HV = 48, C = 10240;
+// The model's geometry (set_geometry, before the first launch): n_embd N, hc HC, D = N*HC, hc_lr LR, GDN v-heads HV and
+// conv channels C, the expert width FF and the query heads NH.  Qwen3.8-Flash-Next's by default; Qwen4-35B-A3B's is
+// 2048 / 4 / 8192 / 256 / 32 / 8192 / 512 / 16.  Host code reads the host copy, kernels the __constant__ one: the
+// names below are the same in both, so every expression keeps its form.  S (the state size, 128) and HK (the GDN
+// key heads, 16) are the same in both models and stay compile-time - shared arrays and launch bounds use them.
+struct PfGeo { int N, HC, D, LR, HV, C, FF, NH, K; };   // K: the routed experts a token (top-k)
+__constant__ PfGeo d_pf_geo = {2560, 4, 10240, 320, 48, 10240, 640, 24, 10};
+PfGeo h_pf_geo = {2560, 4, 10240, 320, 48, 10240, 640, 24, 10};
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#define PF_GEO d_pf_geo
+#else
+#define PF_GEO h_pf_geo
+#endif
+#define N (PF_GEO.N)
+#define HC (PF_GEO.HC)
+#define D (PF_GEO.D)
+#define LR (PF_GEO.LR)
+#define HV (PF_GEO.HV)
+#define C (PF_GEO.C)
+#define FF (PF_GEO.FF)
+#define NH (PF_GEO.NH)
+#define K (PF_GEO.K)
+constexpr int S = 128, HK = 16;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #if defined(MAYA_USE_HIP) && defined(__gfx906__)
@@ -129,7 +150,7 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
 // F-2: gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next half's norm
 // weights - the same thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are
 // the same bits, and R is not read back
-constexpr int GRW_PER = (N + 255) / 256;
+constexpr int GRW_PER = (2560 + 255) / 256;   // the register row: the widest n_embd (Qwen3.8's), N <= 2560 uses a prefix
 __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict__ R, const float* __restrict__ bo,
                                                                const float* __restrict__ inj, int64_t inj_ld,
                                                                const float* __restrict__ w, float eps,
@@ -402,7 +423,7 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
 #pragma unroll
     for (int i = 0; i < REG; ++i) { v[i] *= rcp; if (isnan(v[i])) v[i] = -FLT_MAX; }
     float selected = 0.0f, selected_sum = 0.0f;
-    for (int rank = 0; rank < 10; ++rank) {
+    for (int rank = 0; rank < K; ++rank) {   // (K <= 32: one lane holds each selected weight)
         float best = v[0];
         int ex = lane;
 #pragma unroll
@@ -414,11 +435,11 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
             if (ob > best || (ob == best && oi < ex)) { best = ob; ex = oi; }
         }
         if ((ex & 31) == lane) { v[ex / 32] = -INFINITY; selected_sum += best; }
-        if (lane == 0) ids[t * 10 + rank] = ex;
+        if (lane == 0) ids[t * K + rank] = ex;
         if (rank == lane) selected = best;
     }
     selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
-    if (lane < 10) wout[t * 10 + lane] = selected / selected_sum;
+    if (lane < K) wout[t * K + lane] = selected / selected_sum;
 }
 // Strata blob: gate/up codes [1280][640 B], down codes [2560][160 B], gate/up scales [1280][40] f16, down scales [2560][10] f16
 template <bool HALF>
@@ -448,22 +469,22 @@ __global__ void blob_dequant_kernel(const uint8_t* __restrict__ blob, uint16_t* 
 }
 __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restrict__ h16, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n * 640) return;
-    const int64_t r = i / 640, k = i % 640;
-    const float g = gu[r * 1280 + 2 * k], u = gu[r * 1280 + 2 * k + 1];
+    if (i >= n * FF) return;
+    const int64_t r = i / FF, k = i % FF;
+    const float g = gu[r * (2 * FF) + 2 * k], u = gu[r * (2 * FF) + 2 * k + 1];
     h16[i] = hf(g / (1.0f + __expf(-g)) * u);
 }
 __global__ void swiglu_split_kernel(const float* __restrict__ gu, uint16_t* __restrict__ h16, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n * 640) return;
-    const int64_t r = i / 640, k = i % 640;
-    const float g = gu[r * 1280 + k], u = gu[r * 1280 + 640 + k];
+    if (i >= n * FF) return;
+    const int64_t r = i / FF, k = i % FF;
+    const float g = gu[r * (2 * FF) + k], u = gu[r * (2 * FF) + FF + k];
     h16[i] = hf(g / (1.0f + __expf(-g)) * u);
 }
 __global__ void swiglu_pair_kernel(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ h16,
                                    int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n * 640) return;
+    if (i >= n * FF) return;
     const float a = g[i];
     h16[i] = hf(a / (1.0f + __expf(-a)) * u[i]);
 }
@@ -482,8 +503,7 @@ __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* 
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
     float s = 0.0f;
-#pragma unroll
-    for (int k = 0; k < 10; ++k) s = fmaf(w[t * 10 + k], Dm[(int64_t) slot[t * 10 + k] * N + d], s);
+    for (int k = 0; k < K; ++k) s = fmaf(w[t * K + k], Dm[(int64_t) slot[t * K + k] * N + d], s);
     bo[i] = s + shared[i] * sigm(sg[t]);
 }
 
@@ -511,21 +531,21 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
 }
 __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
-    q[i] = qf[t * 24 * 512 + h * 512 + d];
+    if (i >= T * NH * 256) return;
+    const int64_t t = i / (NH * 256), h = (i / 256) % NH, d = i % 256;
+    q[i] = qf[t * NH * 512 + h * 512 + d];
 }
 __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
                                  int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
-    o16[i] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * 24 * 512 + h * 512 + 256 + d]))));
+    if (i >= T * NH * 256) return;
+    const int64_t t = i / (NH * 256), h = (i / 256) % NH, d = i % 256;
+    o16[i] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * NH * 512 + h * 512 + 256 + d]))));
 }
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
 // resident (table >= 0), and the host copy and the prompt path's staging pool (both identity layout) when given.
-__global__ void kv_append_kernel(const float* __restrict__ K, const float* __restrict__ V, int64_t pos0,
+__global__ void kv_append_kernel(const float* __restrict__ Kc, const float* __restrict__ V, int64_t pos0,
                                  const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
                                  uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                                  maya::kernels::KvHostPools host, maya::kernels::KvHostPools stage) {
@@ -533,7 +553,7 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
     const int kvh = blockIdx.y, g = blockIdx.z >> 1;
     const bool is_v = (blockIdx.z & 1) != 0;
     const int d = g * 64 + threadIdx.x;
-    const float x = (is_v ? V : K)[t * 512 + kvh * 256 + d];
+    const float x = (is_v ? V : Kc)[t * 512 + kvh * 256 + d];
     const int64_t pos = pos0 + t;
     const int64_t page = table[pos / page_size];
     const int64_t row = (page * 2 + kvh) * page_size + pos % page_size;
@@ -582,12 +602,12 @@ __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict
 
 }  // namespace
 
-void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
+void kv_append(const float* Kc, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                void* stream, const maya::kernels::KvHostPools* host, const maya::kernels::KvHostPools* stage) {
     if (T <= 0) return;
     kv_append_kernel<<<dim3((unsigned) T, 2, 8), 64, 0, (cudaStream_t) stream>>>(
-        K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
+        Kc, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
         host ? *host : maya::kernels::KvHostPools{}, stage ? *stage : maya::kernels::KvHostPools{});
     check("kv_append");
 }
@@ -677,7 +697,7 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
     else if (n_expert == 256)
         route_kernel<8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
     else
-        maya::kernels::router_top10(logits, (int) T, (int) n_expert, 10, ids, weights, stream);
+        maya::kernels::router_top10(logits, (int) T, (int) n_expert, K, ids, weights, stream);
     check("route");
 }
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
@@ -690,16 +710,16 @@ void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, voi
 }
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream) {
     if (n <= 0) return;
-    swiglu_il_kernel<<<blocks_for(n * 640), 256, 0, (cudaStream_t) stream>>>(gu, h16, n);
+    swiglu_il_kernel<<<blocks_for(n * FF), 256, 0, (cudaStream_t) stream>>>(gu, h16, n);
     check("swiglu_interleaved");
 }
 void swiglu_split(const float* gu, uint16_t* h16, int64_t n, void* stream) {
     if (n <= 0) return;
-    swiglu_split_kernel<<<blocks_for(n * 640), 256, 0, (cudaStream_t) stream>>>(gu, h16, n);
+    swiglu_split_kernel<<<blocks_for(n * FF), 256, 0, (cudaStream_t) stream>>>(gu, h16, n);
     check("swiglu_split");
 }
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream) {
-    swiglu_pair_kernel<<<blocks_for(n * 640), 256, 0, (cudaStream_t) stream>>>(g, u, h16, n);
+    swiglu_pair_kernel<<<blocks_for(n * FF), 256, 0, (cudaStream_t) stream>>>(g, u, h16, n);
     check("swiglu_pair");
 }
 namespace {
@@ -735,12 +755,29 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
     check("rope");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
-    split_q_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
+    split_q_kernel<<<blocks_for(T * NH * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
     check("split_q");
 }
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream) {
-    gate_attn_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T);
+    gate_attn_kernel<<<blocks_for(T * NH * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T);
     check("gate_attn");
+}
+
+bool set_geometry(int n_embd, int hc, int hc_lr, int v_heads, int conv_channels, int n_ff, int n_head, int k) {
+    PfGeo g{n_embd, hc, n_embd * hc, hc_lr, v_heads, conv_channels, n_ff, n_head, k};
+    if (n_embd <= 0 || hc <= 0 || hc_lr <= 0 || v_heads <= 0 || conv_channels % 128 || n_ff <= 0 || n_head <= 0 ||
+        k < 1 || k > 32)
+        return false;
+    // __constant__ memory is per device: every GPU a layer split may run the prompt on gets the geometry
+    int cur = 0, n_dev = 0;
+    if (cudaGetDevice(&cur) != cudaSuccess || cudaGetDeviceCount(&n_dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    bool ok = true;
+    for (int d = 0; d < n_dev && ok; ++d)
+        ok = cudaSetDevice(d) == cudaSuccess && cudaMemcpyToSymbol(d_pf_geo, &g, sizeof g) == cudaSuccess;
+    cudaSetDevice(cur);
+    if (!ok) { cudaGetLastError(); return false; }
+    h_pf_geo = g;
+    return true;
 }
 
 }  // namespace maya::prefill

@@ -64,6 +64,8 @@ void act_quant_any(const float* x, int n, ActQ& a);
 /// The process-wide layout (canonical Q2_0 until `expert_layout_load` finds a native pack).
 const ExpertLayout& expert_layout();
 /// Reads `<pack_dir>/native_experts.txt` when it exists (a native pack), else sets the canonical layout.
-bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err);
+/// `n_embd` / `n_ff`: the model's expert geometry (Qwen4-35B-A3B: 2048 / 512), the canonical Qwen3.8 one by default.
+bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err,
+                        int64_t n_embd = H, int64_t n_ff = FF);
 
 }  // namespace maya::kernels::cpu

@@ -172,6 +172,10 @@ class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
                  pre: str = "qwen35", special_ids: dict[str, int] | None = None):
         self.tokens = tokens
+        # Qwen4 (qwen4exp, e.g. Qwen4-35B-A3B) names its pre-tokenizer `qwen4`; llama.cpp's llama-vocab.cpp maps it
+        # to LLAMA_VOCAB_PRE_TYPE_QWEN35 (ggml-org/llama.cpp#33626), the same splits as `qwen35`
+        if pre == "qwen4":
+            pre = "qwen35"
         self.pre = pre
         # Each supported scheme names a transcription of the vendored llama.cpp reference; an
         # unknown scheme is REFUSED rather than silently tokenized with the wrong splits.

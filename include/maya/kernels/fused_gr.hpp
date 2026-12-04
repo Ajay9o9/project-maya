@@ -13,7 +13,8 @@
 //                   mixed[d] = mean_c  xn[c,d] * sigmoid(w_up[c*n_embd + d] . lo)
 //
 // FP32 activations and BF16 weights, like the native MMVF contract; the summation order differs from it (G-C
-// judges the result).  Geometry is the artifact's: n_embd 2560, hc 4, hc_lr 320.  `inj_prev` and `inject_out`
+// judges the result).  hc 4; n_embd / hc_lr per model (FusedGrArgs): Qwen3.8-Flash-Next 2560 / 320, Qwen4-35B-A3B
+// 2048 / 256 (fused_gr_supported says which).  `inj_prev` and `inject_out`
 // must be different buffers (every block reads the former while one block writes the latter).
 #pragma once
 
@@ -36,6 +37,8 @@ struct FusedGrArgs {
     float* rs = nullptr;               ///< workspace, hc floats
     float* inject_out = nullptr;       ///< hc floats (when w_inject)
     float* mixed = nullptr;            ///< n_embd
+    int n_embd = 2560;                 ///< the model's geometry: one of fused_gr_supported's
+    int hc_lr = 320;
 };
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);

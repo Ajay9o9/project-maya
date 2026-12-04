@@ -470,6 +470,63 @@ private:
         // inside the alignment padding - there is no data section to validate
         if (data_start_ > size_ && !tensors_.empty())
             throw std::runtime_error("GGUF: data section starts past EOF");
+        split_merged_qwen4exp();
+    }
+
+    // Qwen4 GGUFs (llama.cpp's conversion/qwen4exp.py, ggml-org/llama.cpp#33626 - Qwen4-35B-A3B) write the matmuls that
+    // read one input as ONE weight [a | b]: hc_{attn,ffn}_down_inject = [down | inject], attn_qkv_gate = [qkv | gate],
+    // ssm_beta_alpha = [beta | alpha] (llama.cpp's create_merged).  The rows of a are first, so each part is a whole-row
+    // byte range of the merged tensor: it is listed here as its own tensor under the name the earlier Qwen3.8 GGUFs
+    // use, the merged one dropped, and every reader (the pack, the native dense loader) sees the separate weights.
+    void split_merged_qwen4exp() {
+        const MetaValue* arch = get("general.architecture");
+        if (arch == nullptr || arch->s != "qwen4exp") return;
+        auto meta_u = [&](const char* key) -> uint64_t {
+            const MetaValue* v = get(key);
+            return v != nullptr ? v->u : 0;
+        };
+        const uint64_t hc = meta_u("qwen4exp.hyper_connection.count");
+        const uint64_t value_dim = meta_u("qwen4exp.ssm.inner_size");
+        struct Merge { const char* merged; const char* a; const char* b; int rule; };   // rule: 0 b=hc, 1 b=value_dim, 2 halves
+        static const Merge merges[] = {
+            {".hc_attn_down_inject.weight", ".hc_attn_down.weight", ".hc_attn_inject.weight", 0},
+            {".hc_ffn_down_inject.weight", ".hc_ffn_down.weight", ".hc_ffn_inject.weight", 0},
+            {".attn_qkv_gate.weight", ".attn_qkv.weight", ".attn_gate.weight", 1},
+            {".ssm_beta_alpha.weight", ".ssm_beta.weight", ".ssm_alpha.weight", 2},
+        };
+        std::set<std::string> names;
+        for (const auto& t : tensors_) names.insert(t.name);
+        std::vector<TensorInfo> out;
+        out.reserve(tensors_.size() + 16);
+        for (auto& t : tensors_) {
+            const Merge* m = nullptr;
+            for (const auto& c : merges)
+                if (t.name.size() > std::strlen(c.merged) && t.name.ends_with(c.merged)) m = &c;
+            if (m == nullptr) { out.push_back(std::move(t)); continue; }
+            if (t.shape.size() != 2)
+                throw std::runtime_error("GGUF: merged tensor " + t.name + " is not 2-D");
+            const uint64_t rows = t.shape[1];
+            const uint64_t nb = m->rule == 0 ? hc : m->rule == 1 ? value_dim : rows / 2;
+            int be = 0, bb = 0;
+            if (nb == 0 || nb >= rows || (m->rule == 2 && rows % 2) || !block_geometry(t.type, be, bb) ||
+                t.shape[0] % (uint64_t) be)
+                throw std::runtime_error("GGUF: cannot split merged tensor " + t.name + " (" + std::to_string(rows) +
+                                         " rows, second part " + std::to_string(nb) + ")");
+            const uint64_t row_bytes = t.shape[0] / (uint64_t) be * (uint64_t) bb;
+            const std::string stem = t.name.substr(0, t.name.size() - std::strlen(m->merged));
+            TensorInfo a = t, b = t;
+            a.name = stem + m->a;
+            a.shape[1] = rows - nb;
+            b.name = stem + m->b;
+            b.shape[1] = nb;
+            b.offset = t.offset + (rows - nb) * row_bytes;
+            if (names.count(a.name) || names.count(b.name))
+                throw std::runtime_error("GGUF: " + t.name + " and a separate " + (names.count(a.name) ? a.name : b.name) +
+                                         " both present");
+            out.push_back(std::move(a));
+            out.push_back(std::move(b));
+        }
+        tensors_ = std::move(out);
     }
 
     std::string path_;
@@ -489,9 +546,11 @@ private:
 // ---- architecture guard (P1.S2). The engine is specialised to ONE model; anything else must be
 // refused with a precise error rather than silently mis-run.
 struct Qwen4ExpGuard {
-    uint32_t block_count = 48, hidden = 2560, experts = 0, experts_used = 0, head_count = 24,
-             head_count_kv = 2;   // 0 = presence-only: pruned variants (the Qwen Coder) legitimately ship
-                                  // fewer experts than the canonical 512; the graph reads the true value
+    // 0 = presence-only.  The engine takes its whole geometry from the file (maya::core::geometry_from_gguf: Qwen3.8-
+    // Flash-Next's 48 x 2560 / 24 heads and Qwen4-35B-A3B's 40 x 2048 / 16 heads alike) and check_all then asserts
+    // every tensor's shape against it, so a fixed number here would only refuse a model the engine can run.  Pruned
+    // variants (the Qwen Coder) ship fewer experts than the canonical 512 for the same reason.
+    uint32_t block_count = 0, hidden = 0, experts = 0, experts_used = 0, head_count = 0, head_count_kv = 2;
 };
 
 inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& want = {}) {

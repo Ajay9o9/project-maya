@@ -116,9 +116,15 @@ bool NativeEmbed::load(const std::string& path, int64_t n_embd, int64_t n_vocab,
         for (const auto& c : gguf.tensors())
             if (c.name == "token_embd.weight") t = &c;
         if (!t || t->shape.size() != 2 || t->shape[0] != (uint64_t) n_embd || t->shape[1] != (uint64_t) n_vocab ||
-            !maya::kernels::iq_supported((int) t->type) || n_embd % 256) {
+            !maya::kernels::iq_dequant_supported((int) t->type) || n_embd % 256) {
             err = "native embedding: token_embd.weight is absent, of another shape, or of a type without a GPU "
-                  "dequantizer";
+                  "dequantizer (want [" + std::to_string(n_embd) + ", " + std::to_string(n_vocab) + "]";
+            if (t != nullptr)
+                err += ", have " + std::to_string(t->shape.size()) + "-D [" +
+                       (t->shape.empty() ? std::string() : std::to_string(t->shape[0])) + ", " +
+                       (t->shape.size() < 2 ? std::string() : std::to_string(t->shape[1])) + "] type " +
+                       std::to_string((int) t->type);
+            err += " in " + path + ")";
             return false;
         }
         row_ = maya::kernels::iq_row_bytes((int) t->type, n_embd);
