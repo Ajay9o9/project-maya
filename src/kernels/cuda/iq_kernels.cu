@@ -596,6 +596,120 @@ bool launch_gu_half(int ty, dim3 grid, cudaStream_t s, const unsigned long long*
 #undef MAYA_GU_HALF
 }
 
+// RW rows of one expert against NE (1 or 2) q8_1 activations, the whole warp: row_dot's per-lane order (k lane-strided,
+// ascending) and its warp_sum for every (row, activation), so every output is bitwise row_dot's.  The RW rows' loads
+// are issued together (row_dot gave each warp one row - a down row of Qwen4-35B-A3B is 352 bytes, 11 a lane - and
+// the warps were all latency), and two entries of the same expert share each weight load.
+template<int TY, int RW, int NE>
+__device__ __forceinline__ void rows_dot(const uint8_t* const* rows, const block_q8_1* const* x, int nb, int lane,
+                                         float (&out)[NE][RW]) {
+    using F = Fmt<TY>;
+    float s[NE][RW];
+#pragma unroll
+    for (int c = 0; c < NE; ++c)
+#pragma unroll
+        for (int u = 0; u < RW; ++u) s[c][u] = 0.0f;
+    const int n = nb * F::ipb;
+#pragma unroll 2
+    for (int k = lane; k < n; k += 32) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+#pragma unroll
+        for (int u = 0; u < RW; ++u)
+#pragma unroll
+            for (int c = 0; c < NE; ++c) s[c][u] += F::dot(rows[u], x[c] + kbx * (F::qk / 32), kbx, iqs);
+    }
+#pragma unroll
+    for (int c = 0; c < NE; ++c)
+#pragma unroll
+        for (int u = 0; u < RW; ++u) out[c][u] = warp_sum(s[c][u]);
+}
+
+// native_gu_kernel with RW rows a warp (2 * n_ff and n_ff whole multiples of 8 * RW) and entries two at a time
+template<int TG, int RW>
+__global__ void __launch_bounds__(256) native_gu_rw_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                           const int32_t* __restrict__ grp_start,
+                                                           const int32_t* __restrict__ n_groups,
+                                                           const int32_t* __restrict__ ent_tok,
+                                                           const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                           float* __restrict__ gate, float* __restrict__ up) {
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 8 + warp) * RW;             // RW rows on one side of the gate | up boundary
+    if (row0 >= 2 * L.n_ff) return;
+    const bool is_up = row0 >= L.n_ff;
+    const int r0 = is_up ? row0 - (int) L.n_ff : row0;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const uint8_t* rows[RW];
+#pragma unroll
+    for (int u = 0; u < RW; ++u) rows[u] = blob + (is_up ? L.up_off : 0) + (size_t) (r0 + u) * L.gu_row;
+    float* dst = is_up ? up : gate;
+    const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    int e = e0;
+    for (; e + 1 < e1; e += 2) {
+        const block_q8_1* x[2] = {xq + (size_t) ent_tok[e] * xb, xq + (size_t) ent_tok[e + 1] * xb};
+        float o[2][RW];
+        rows_dot<TG, RW, 2>(rows, x, nb, lane, o);
+        if (lane == 0)
+#pragma unroll
+            for (int u = 0; u < RW; ++u) { dst[(size_t) e * L.n_ff + r0 + u] = o[0][u]; dst[(size_t) (e + 1) * L.n_ff + r0 + u] = o[1][u]; }
+    }
+    if (e < e1) {
+        const block_q8_1* x[1] = {xq + (size_t) ent_tok[e] * xb};
+        float o[1][RW];
+        rows_dot<TG, RW, 1>(rows, x, nb, lane, o);
+        if (lane == 0)
+#pragma unroll
+            for (int u = 0; u < RW; ++u) dst[(size_t) e * L.n_ff + r0 + u] = o[0][u];
+    }
+}
+
+// native_down_kernel with RW rows a warp (n_embd a whole multiple of 8 * RW) and entries two at a time
+template<int TD, int RW>
+__global__ void __launch_bounds__(256) native_down_rw_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                             const int32_t* __restrict__ grp_start,
+                                                             const int32_t* __restrict__ n_groups,
+                                                             const int32_t* __restrict__ ent_dst,
+                                                             const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                             float* __restrict__ out) {
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = (blockIdx.x * 8 + warp) * RW;
+    if (r0 >= L.n_embd) return;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const uint8_t* rows[RW];
+#pragma unroll
+    for (int u = 0; u < RW; ++u) rows[u] = blob + L.down_off + (size_t) (r0 + u) * L.d_row;
+    const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    int e = e0;
+    for (; e + 1 < e1; e += 2) {
+        const block_q8_1* x[2] = {hq + (size_t) e * hb, hq + (size_t) (e + 1) * hb};
+        float o[2][RW];
+        rows_dot<TD, RW, 2>(rows, x, nb, lane, o);
+        if (lane == 0)
+#pragma unroll
+            for (int u = 0; u < RW; ++u) { out[(size_t) ent_dst[e] * L.n_embd + r0 + u] = o[0][u]; out[(size_t) ent_dst[e + 1] * L.n_embd + r0 + u] = o[1][u]; }
+    }
+    if (e < e1) {
+        const block_q8_1* x[1] = {hq + (size_t) e * hb};
+        float o[1][RW];
+        rows_dot<TD, RW, 1>(rows, x, nb, lane, o);
+        if (lane == 0)
+#pragma unroll
+            for (int u = 0; u < RW; ++u) out[(size_t) ent_dst[e] * L.n_embd + r0 + u] = o[0][u];
+    }
+}
+
+// two rows a warp for the gate/up and the down kernels (RTX 3090, a 2-token window: +5% decode, bitwise the same);
+// MAYA_EXP_RW=0: one row a warp
+bool expert_rw() {
+    static const bool v = [] { const char* e = std::getenv("MAYA_EXP_RW"); return !(e && e[0] == '0'); }();
+    return v;
+}
+
 __global__ void swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
                                       float limit, long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
@@ -1220,48 +1334,64 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                          L.u_type);
             return false;
         }
-    } else switch (L.gu_type) {
-        case 16: native_gu_kernel<16><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-        case 17: native_gu_kernel<17><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-        case 18: native_gu_kernel<18><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-        case 21: native_gu_kernel<21><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-        case 22: native_gu_kernel<22><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-        case 23: native_gu_kernel<23><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-        case 29: native_gu_kernel<29><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-        case 19: native_gu_kernel<19><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-        case 42: native_gu_kernel<42><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-        case 10: native_gu_kernel<10><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-        case 11: native_gu_kernel<11><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-        case 12: native_gu_kernel<12><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-        case 13: native_gu_kernel<13><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-        case 14: native_gu_kernel<14><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-        case 20: native_gu_kernel<20><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+    } else {
+        const bool rw = expert_rw() && L.n_ff % 16 == 0;
+        const dim3 grw((unsigned) (2 * L.n_ff / 16), (unsigned) cap_groups);
+#define MAYA_GU_CASE(T) case T: \
+            if (rw) native_gu_rw_kernel<T, 2><<<grw, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
+            else native_gu_kernel<T><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
+            break;
+        switch (L.gu_type) {
+        MAYA_GU_CASE(16)
+        MAYA_GU_CASE(17)
+        MAYA_GU_CASE(18)
+        MAYA_GU_CASE(21)
+        MAYA_GU_CASE(22)
+        MAYA_GU_CASE(23)
+        MAYA_GU_CASE(29)
+        MAYA_GU_CASE(19)
+        MAYA_GU_CASE(42)
+        MAYA_GU_CASE(10)
+        MAYA_GU_CASE(11)
+        MAYA_GU_CASE(12)
+        MAYA_GU_CASE(13)
+        MAYA_GU_CASE(14)
+        MAYA_GU_CASE(20)
         default: std::fprintf(stderr, "native_expert_grouped: gate/up type %d\n", L.gu_type); return false;
+        }
+#undef MAYA_GU_CASE
     }
     check("native_expert_grouped/gu");
     const long long nh = (long long) cap_entries * L.n_ff;
     swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, swiglu_limit, nh);
     quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
     const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) cap_groups);
+    const bool rwd = expert_rw() && L.n_embd % 16 == 0;
+    const dim3 gdrw((unsigned) (L.n_embd / 16), (unsigned) cap_groups);
+#define MAYA_DOWN_CASE(T) case T: \
+        if (rwd) native_down_rw_kernel<T, 2><<<gdrw, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \
+        else native_down_kernel<T><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \
+        break;
     switch (L.d_type) {
-        case 6: native_down_kernel<6><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 18: native_down_kernel<18><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 20: native_down_kernel<20><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 23: native_down_kernel<23><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 42: native_down_kernel<42><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 10: native_down_kernel<10><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 11: native_down_kernel<11><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 12: native_down_kernel<12><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 13: native_down_kernel<13><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 14: native_down_kernel<14><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 16: native_down_kernel<16><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 17: native_down_kernel<17><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 19: native_down_kernel<19><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 21: native_down_kernel<21><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 22: native_down_kernel<22><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 29: native_down_kernel<29><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        MAYA_DOWN_CASE(6)
+        MAYA_DOWN_CASE(18)
+        MAYA_DOWN_CASE(20)
+        MAYA_DOWN_CASE(23)
+        MAYA_DOWN_CASE(42)
+        MAYA_DOWN_CASE(10)
+        MAYA_DOWN_CASE(11)
+        MAYA_DOWN_CASE(12)
+        MAYA_DOWN_CASE(13)
+        MAYA_DOWN_CASE(14)
+        MAYA_DOWN_CASE(16)
+        MAYA_DOWN_CASE(17)
+        MAYA_DOWN_CASE(19)
+        MAYA_DOWN_CASE(21)
+        MAYA_DOWN_CASE(22)
+        MAYA_DOWN_CASE(29)
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); return false;
     }
+#undef MAYA_DOWN_CASE
     check("native_expert_grouped/down");
     return true;   // glm-dsa B3.5: launched
 }
