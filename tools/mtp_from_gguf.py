@@ -84,6 +84,9 @@ def main() -> int:
     ap.add_argument("--input-norms-plus-one", action="store_true")
     ap.add_argument("--experts", choices=("auto", "native", "q2_0"), default="auto",
                     help="native: the GGUF's own expert rows; q2_0: requantized to 2 bits; auto: native where supported")
+    ap.add_argument("--draft-vocab", default="auto",
+                    help="the draft head's token subset to copy into --out as draft_vocab.bin (auto: data/draft_vocab-qwen4.bin "
+                         "for a Qwen4 file; none: the full vocabulary)")
     ap.add_argument("--hnorm", choices=("auto", "stream", "joint"), default="auto",
                     help="the hidden input's norm: per hyper-connection stream (llama.cpp's qwen4exp graph) or joint")
     a = ap.parse_args()
@@ -198,6 +201,16 @@ def main() -> int:
             lines.append(f"{name} {kind} {rows} {cols} {off} {len(raw_b)}")
             off += len(raw_b)
     (out / "dense.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    # the draft head's token subset: the drafter scores only these rows of the head (a ~8x smaller read a draft step)
+    dv = a.draft_vocab
+    if dv == "auto":
+        dv = str(Path(__file__).resolve().parent.parent / "data" / "draft_vocab-qwen4.bin") if merged else "none"
+    if dv != "none":
+        import shutil
+        shutil.copyfile(dv, out / "draft_vocab.bin")
+        print(f"draft vocabulary: {Path(dv).name} -> {out / 'draft_vocab.bin'}")
+    elif (out / "draft_vocab.bin").exists():
+        (out / "draft_vocab.bin").unlink()
     print(f"MTP draft layer from blk.{b} of {Path(a.gguf).name} (n_embd {H}, {NE} experts x {FF}, experts "
           f"{'native ' + str(gu_type) + '/' + str(d_type) if native else 'q2_0'}, hnorm {hnorm}): experts.bin {(out / 'experts.bin').stat().st_size} B, "
           f"dense.bin {off} B, {len(lines)} tensors -> {out} ({time.time() - t0:.0f} s)")

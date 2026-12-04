@@ -32,6 +32,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -1116,7 +1117,12 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
-    if (n_in / 32 < 2 * WARPS * WARP / Qi) {
+    // WARPS rows a block (SmallK) whenever K is small or the output is wide: each thread takes the same activation
+    // blocks in the same order and the partials reduce the same way in both forms, so every row is bitwise the same -
+    // only a wide output's one-row blocks (8192 of them for a 2048 -> 8192 projection) become WARPS-row ones.
+    // MAYA_SMALL_MMVQ_ROWS=0 keeps the earlier rule.
+    static const bool wide_rows = [] { const char* v = std::getenv("MAYA_SMALL_MMVQ_ROWS"); return v == nullptr || std::atoi(v) != 0; }();
+    if (n_in / 32 < 2 * WARPS * WARP / Qi || (wide_rows && n_out >= 1024)) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_small_mmvq_kernel<Weight, Qi, true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
