@@ -157,6 +157,26 @@ const int8_t kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 
 
 int iq4nl_code(int code) { return kIq4Nl[code & 15]; }
 
+namespace {
+bool g_ple_q8 = false;   // the open table's rows are Q8_0 (PleTable::open)
+}
+
+void ple_dequant_row(const uint8_t* row, float* out) {
+    if (!g_ple_q8) {
+        iq4nl_dequant_row(row, out);
+        return;
+    }
+    const int blocks = ple_head_dim() / 32;
+    for (int b = 0; b < blocks; ++b) {
+        const uint8_t* blk = row + (size_t) b * 34;
+        uint16_t dbits;
+        std::memcpy(&dbits, blk, 2);
+        const float d = f32_from_f16(dbits);
+        const int8_t* qs = (const int8_t*) (blk + 2);
+        for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * (float) qs[j];
+    }
+}
+
 void iq4nl_dequant_row(const uint8_t* row, float* out160) {
     const int blocks = ple_head_dim() / 32;   // (out160: one row, head_dim values - 160 on Qwen3.8, 128 on Qwen4)
     for (int b = 0; b < blocks; ++b) {
@@ -219,8 +239,17 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
-    if (std::strcmp(t->type_name(), "IQ4_NL") != 0) {
-        err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not IQ4_NL";
+    const bool q8 = std::strcmp(t->type_name(), "Q8_0") == 0;
+    if (std::strcmp(t->type_name(), "IQ4_NL") != 0 && !q8) {
+        err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not IQ4_NL or Q8_0";
+        close();
+        return false;
+    }
+    // the row's bytes follow the table's type (the geometry was set for IQ4_NL)
+    g_ple_q8 = q8;
+    g_ple_geom.row_bytes = (g_ple_geom.head_dim / 32) * (q8 ? 34 : 18);
+    if (g_ple_geom.row_bytes > PLE_MAX_ROW_BYTES) {
+        err = "per_layer_token_embd.weight: a row of " + std::to_string(g_ple_geom.row_bytes) + " bytes";
         close();
         return false;
     }
@@ -293,7 +322,7 @@ void PleTable::read_row(uint32_t row, float* out160) const {
             std::memset(out160, 0, (size_t) ple_head_dim() * sizeof(float));
             return;
         }
-        iq4nl_dequant_row(raw, out160);
+        ple_dequant_row(raw, out160);
         impl_->bytes_read += ple_row_bytes();
         return;
     }
@@ -301,7 +330,7 @@ void PleTable::read_row(uint32_t row, float* out160) const {
         std::memset(out160, 0, (size_t) ple_head_dim() * sizeof(float));
         return;
     }
-    iq4nl_dequant_row(impl_->data + (size_t) row * ple_row_bytes(), out160);
+    ple_dequant_row(impl_->data + (size_t) row * ple_row_bytes(), out160);
     impl_->bytes_read += ple_row_bytes();
 }
 
@@ -336,7 +365,7 @@ bool PleTable::collect(float* out2560, std::string& err) {
     if (impl_->mode == PleIo::Direct) {
         if (!impl_->reader.collect(impl_->ticket, err)) return false;
         for (int h = 0; h < PLE_N_HEADS; ++h)
-            iq4nl_dequant_row(impl_->raw + (size_t) h * ple_row_bytes(), out2560 + (size_t) h * ple_head_dim());
+            ple_dequant_row(impl_->raw + (size_t) h * ple_row_bytes(), out2560 + (size_t) h * ple_head_dim());
         impl_->bytes_read += (uint64_t) PLE_N_HEADS * ple_row_bytes();
         return true;
     }
@@ -351,7 +380,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         std::vector<uint8_t> raw(n * ple_row_bytes());
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
-        for (size_t i = 0; i < n; ++i) iq4nl_dequant_row(raw.data() + i * ple_row_bytes(), out + i * ple_head_dim());
+        for (size_t i = 0; i < n; ++i) ple_dequant_row(raw.data() + i * ple_row_bytes(), out + i * ple_head_dim());
         impl_->bytes_read += (uint64_t) n * ple_row_bytes();
         return true;
     }

@@ -51,7 +51,7 @@ inline constexpr float NG_RMS_EPS = 1e-6f;
 // 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
 inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
 inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90
-inline constexpr int PLE_MAX_ROW_BYTES = PLE_ROW_BYTES;                  // the bound for a host row buffer
+inline constexpr int PLE_MAX_ROW_BYTES = (PLE_HEAD_DIM / 32) * 34;      // the bound for a host row buffer (Q8_0 rows)
 
 /// The model's PLE geometry, process-wide: set once from the model file before the table opens or a graph is
 /// captured (ple_set_geom), Qwen3.8's by default.  Every row is IQ4_NL: head_dim / 32 blocks of 18 bytes.
@@ -124,6 +124,9 @@ int iq4nl_code(int code);
 /// so byte j carries elements j and j+16 - NOT 2j and 2j+1, which is the natural reading and which produces
 /// a perfectly plausible embedding of the wrong 160 values.
 void iq4nl_dequant_row(const uint8_t* row, float* out160);
+/// One table row in the table's own type (IQ4_NL, or Q8_0 - unsloth's UD-Q6_K and up store the table in Q8_0:
+/// head_dim / 32 blocks of 34 bytes), set when the table opens.
+void ple_dequant_row(const uint8_t* row, float* out);
 
 /// How the table's rows are read (plan v0.3 P2). `Direct` is the default: unbuffered 4 KiB reads from the SSD,
 /// so the table never occupies RAM or the OS file cache. `Mmap` is the earlier memory-mapped path, kept as the
