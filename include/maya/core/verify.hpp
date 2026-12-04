@@ -207,6 +207,12 @@ private:
     cudaStream_t side_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr;
     cudaEvent_t ev_join_[2] = {};
+    // the PCIe share and the CPU share on branches of their own, beside the VRAM experts (MAYA_MOE_SIDE=0: inline);
+    // the PCIe call has its own expert scratch (the grouped call's swiglu / quantize sweep every entry of theirs)
+    cudaStream_t side2_ = nullptr, side3_ = nullptr;
+    cudaEvent_t ev_plan_ = nullptr;
+    cudaEvent_t ev_join2_[2] = {}, ev_join3_[2] = {};
+    void* hit_scratch2_ = nullptr;
     struct FlagSet { uint32_t* flag; uint32_t value; };
     FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);

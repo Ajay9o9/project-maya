@@ -124,7 +124,9 @@ Verifier::~Verifier() {
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
     if (cs_) cudaStreamDestroy(cs_);
     if (side_) { cudaStreamSynchronize(side_); cudaStreamDestroy(side_); }
-    for (cudaEvent_t e : {ev_fork_, ev_join_[0], ev_join_[1]}) if (e) cudaEventDestroy(e);
+    for (cudaStream_t st : {side2_, side3_}) if (st) { cudaStreamSynchronize(st); cudaStreamDestroy(st); }
+    for (cudaEvent_t e : {ev_fork_, ev_join_[0], ev_join_[1], ev_plan_, ev_join2_[0], ev_join2_[1], ev_join3_[0], ev_join3_[1]})
+        if (e) cudaEventDestroy(e);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
@@ -258,6 +260,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
             maya::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
             maya::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
+        hit_scratch2_ = b.take<uint8_t>(std::max<uint64_t>(
+            maya::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
+            maya::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
         head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
         sh_bf16_ = b.take<uint16_t>(T * N); sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
@@ -301,6 +306,19 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                                  cudaEventCreateWithFlags(&ev_join_[1], cudaEventDisableTiming) == cudaSuccess;
             if (!ok_side) {
                 err = "verify: side stream create failed";
+                return false;
+            }
+        }
+        const char* v2 = std::getenv("MAYA_MOE_SIDE");
+        if (!(v2 && v2[0] == '0')) {
+            bool ok2 = cudaStreamCreateWithFlags(&side2_, cudaStreamNonBlocking) == cudaSuccess &&
+                       cudaStreamCreateWithFlags(&side3_, cudaStreamNonBlocking) == cudaSuccess &&
+                       cudaEventCreateWithFlags(&ev_plan_, cudaEventDisableTiming) == cudaSuccess;
+            for (int i = 0; i < 2 && ok2; ++i)
+                ok2 = cudaEventCreateWithFlags(&ev_join2_[i], cudaEventDisableTiming) == cudaSuccess &&
+                      cudaEventCreateWithFlags(&ev_join3_[i], cudaEventDisableTiming) == cudaSuccess;
+            if (!ok2) {
+                err = "verify: expert branch streams create failed";
                 return false;
             }
         }
@@ -737,20 +755,34 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         float* hit_out = hit_out_ + (size_t) tb * K * N;
         const auto& lay = maya::kernels::cpu::expert_layout();
         // plan v0.3 P6: the VRAM groups now; the PCIe groups once the copy engine has landed them in staging
-        auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn) -> bool {
+        auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, void* scratch,
+                           cudaStream_t st) -> bool {
             if (lay.native) {
                 // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
                 const auto& f = lay.fmt[(size_t) l];
                 const NativeExpertLayout L = native_expert_layout(f.gu_type, f.u_type, f.d_type, f.n_embd, f.n_ff);
                 return native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,   // glm-dsa B3.5: false, no std::exit
-                                             nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, hit_out, cs);
+                                             nat_xq_ + (size_t) tb * (N / 32) * 36, scratch, hit_out, st);
             } else {
                 moe_grouped_s2(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
-                               hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, hit_out, cs);
+                               hit_xs_ + (size_t) tb * (N / 32), scratch, hit_out, st);
             }
             return true;   // glm-dsa B3.5: launched
         };
-        if (!grouped(p_ptr, p_start, p_counts)) {   // (the PCIe call below has the same types: it cannot fail then)
+        // the PCIe and CPU shares branch off here, once the plan is in place, and run beside the VRAM groups: they
+        // write disjoint rows (the PCIe groups' entries of hit_out, the CPU rows of parts_); joined before the add
+        const bool branches = side2_ != nullptr && !all_resident_;
+        cudaStream_t sp = cs, sc = cs;
+        if (branches) {
+            if (cudaEventRecord(ev_plan_, cs) != cudaSuccess || cudaStreamWaitEvent(side2_, ev_plan_, 0) != cudaSuccess ||
+                cudaStreamWaitEvent(side3_, ev_plan_, 0) != cudaSuccess) {
+                err = "verify: expert branch fork failed";
+                return false;
+            }
+            sp = side2_;
+            sc = side3_;
+        }
+        if (!grouped(p_ptr, p_start, p_counts, hit_scratch_, cs)) {   // (the PCIe call below has the same types: it cannot fail then)
             err = "verify layer " + std::to_string(l) + ": no device kernel for its expert types";
             return false;
         }
@@ -763,29 +795,36 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 21, grp);
             stamp(l, 22, grp);
         } else {
-        if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
-        else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
+        if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, sp);
+        else wait_flag_ge(m_flagB_, ring, sp);                 // the PCIe share is in staging (DMA) or mapped
         if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
             const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
             uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
-            fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
-            rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+            fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, sp);
+            rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), sp);
         }
         stamp(l, 21, grp);
-        grouped(p_ptr2, p_start2, p_counts + 2);
+        grouped(p_ptr2, p_start2, p_counts + 2, branches ? hit_scratch2_ : hit_scratch_, sp);
         stamp(l, 22, grp);
         if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
-            wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
+            wait_flag_ge_or(m_flag_, ring, skip_ + grp, sc);
             copy_or_zero_from_mapped(parts_ + (size_t) tb * K * N, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
-                                     skip_ + grp, ring, cs);
+                                     skip_ + grp, ring, sc);
         } else {
-            wait_flag_ge(m_flag_, ring, cs);               // the CPU's share is in the mapped rows
+            wait_flag_ge(m_flag_, ring, sc);               // the CPU's share is in the mapped rows
             stamp(l, 23, grp);
             if (dec_batch)   // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
                 copy_rows_from_mapped(parts_ + (size_t) tb * K * N, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
-                                      p_dst, p_counts + 1, cs);
+                                      p_dst, p_counts + 1, sc);
             else
-                copy_from_mapped(parts_ + (size_t) tb * K * N, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
+                copy_from_mapped(parts_ + (size_t) tb * K * N, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, sc);
+        }
+        if (branches) {   // the main stream takes both branches back before the add
+            if (cudaEventRecord(ev_join2_[grp], side2_) != cudaSuccess || cudaEventRecord(ev_join3_[grp], side3_) != cudaSuccess ||
+                cudaStreamWaitEvent(cs, ev_join2_[grp], 0) != cudaSuccess || cudaStreamWaitEvent(cs, ev_join3_[grp], 0) != cudaSuccess) {
+                err = "verify: expert branch join failed";
+                return false;
+            }
         }
         }   // (not all resident)
         if (side_ && cudaStreamWaitEvent(cs, ev_join_[grp], 0) != cudaSuccess) {   // the shared expert's branch
