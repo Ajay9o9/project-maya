@@ -4698,6 +4698,9 @@ static int glm_pack_generate(const Options& o) {
 // architecture keeps the defaults: the GLM check further down names the right runner for it.
 // set once the expert cache holds every (layer, expert) pair; the verify window then keeps its activations on the GPU
 static bool g_all_experts_resident = false;
+// MAYA_ZERO_COPY_MISS=1: every expert's pinned host copy, aliased for the device ([n_layers][n_expert]), so the verify
+// window runs the all-resident graph with the few experts outside VRAM read over PCIe (empty: off or not possible)
+static std::vector<unsigned long long> g_zero_copy_aliases;
 
 static maya::core::ModelGeometry file_geometry(const std::string& gguf_path) {
     static std::string cached_path;
@@ -6501,6 +6504,20 @@ int main(int argc, char** argv) {
     drive.d.split_rows = !o.no_split_rows;
     drive.d.pool = &pool;
     drive.d.src = srcp;
+    if (srcp != nullptr && [] { const char* v = std::getenv("MAYA_ZERO_COPY_MISS"); return v && std::atoi(v) != 0; }()) {
+        std::vector<unsigned long long> al((size_t) g.n_layers * (size_t) g.n_expert, 0);
+        bool all = true;
+        for (int64_t l = 0; l < g.n_layers && all; ++l)
+            for (int64_t e = 0; e < g.n_expert; ++e) {
+                const uint8_t* d = srcp->device_alias(l, e);
+                if (d == nullptr) { all = false; break; }
+                al[(size_t) (l * g.n_expert + e)] = (unsigned long long) d;
+            }
+        if (all) g_zero_copy_aliases.swap(al);
+        std::fprintf(stderr, "maya generate: zero-copy misses %s\n",
+                     all ? "on: the experts outside VRAM are read from their pinned host copies (no host round trip)"
+                         : "unavailable: the expert source has no device aliases (pinned host copies) for every expert");
+    }
     drive.d.n_expert = g.n_expert;
     drive.d.jobs.resize((size_t) K);
     // ---- R4.2c: THE HIT PATH.  Every one of these is required for `hits_ready()`, which is all-or-nothing on
@@ -7361,7 +7378,11 @@ int main(int argc, char** argv) {
         }
         // all resident: the window plans its expert groups on the device and never waits on the host (MAYA_ALL_RESIDENT=0:
         // the host handshake as before)
-        ver.set_all_resident(g_all_experts_resident && [] { const char* v = std::getenv("MAYA_ALL_RESIDENT");
+        if (!g_all_experts_resident && !g_zero_copy_aliases.empty() && !ver.set_host_aliases(g_zero_copy_aliases, err)) {
+            std::fprintf(stderr, "maya generate: %s\n", err.c_str());
+            return 1;
+        }
+        ver.set_all_resident((g_all_experts_resident || !g_zero_copy_aliases.empty()) && [] { const char* v = std::getenv("MAYA_ALL_RESIDENT");
                                                              return v == nullptr || std::atoi(v) != 0; }());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err) ||
             !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head, ver.final_R_all(), err)) {
@@ -9274,7 +9295,11 @@ int main(int argc, char** argv) {
         vh.blob = thits.blob;
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
         vh.n_slots = xcache.slots();
-        ver.set_all_resident(g_all_experts_resident && [] { const char* v = std::getenv("MAYA_ALL_RESIDENT");
+        if (!g_all_experts_resident && !g_zero_copy_aliases.empty() && !ver.set_host_aliases(g_zero_copy_aliases, err)) {
+            std::fprintf(stderr, "maya generate: %s\n", err.c_str());
+            return 1;
+        }
+        ver.set_all_resident((g_all_experts_resident || !g_zero_copy_aliases.empty()) && [] { const char* v = std::getenv("MAYA_ALL_RESIDENT");
                                                              return v == nullptr || std::atoi(v) != 0; }());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
@@ -9565,6 +9590,9 @@ int main(int argc, char** argv) {
                         ver.ms_commit / rounds,
                         (double) (drive.d.multi_misses - misses0) / (double) (rounds * g.n_layers),
                         (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers));
+        if (rounds > 0 && !g_zero_copy_aliases.empty())
+            std::printf("%-24s %llu experts read from their host copies over PCIe (%.3f a round)\n", "zero-copy misses",
+                        maya::kernels::resident_plan_misses(), (double) maya::kernels::resident_plan_misses() / rounds);
         if (rounds > 0)
             std::printf("%-24s gate/up %.3f  quantize %.3f  down %.3f ms/round; %.1f GB/s over the rows phases; "
                         "CPU pool call %.3f ms/round\n", "pool multi", pool.ms_multi_gu / rounds,

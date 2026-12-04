@@ -115,6 +115,20 @@ void Verifier::diag(std::FILE* f) const {
                  rd(h_seq_), rd(h_flag_), rd(h_flagA_), rd(h_flagB_));
 }
 
+bool Verifier::set_host_aliases(const std::vector<unsigned long long>& aliases, std::string& err) {
+    if (host_alias_ == nullptr && cudaMalloc((void**) &host_alias_, aliases.size() * sizeof(unsigned long long)) != cudaSuccess) {
+        host_alias_ = nullptr;
+        err = "verify: the host alias table does not fit";
+        return false;
+    }
+    if (cudaMemcpy(host_alias_, aliases.data(), aliases.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice) !=
+        cudaSuccess) {
+        err = "verify: the host alias table upload failed";
+        return false;
+    }
+    return true;
+}
+
 Verifier::~Verifier() {
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
@@ -129,6 +143,7 @@ Verifier::~Verifier() {
         if (e) cudaEventDestroy(e);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (arena_) cudaFree(arena_);
+    if (host_alias_) cudaFree(host_alias_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
                      h_flagA_, h_plan_, h_flagB_};
     for (void* h : hosts)
@@ -681,7 +696,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
-                          (uint32_t) ((l - lb_) * G + grp + 1), cs);
+                          (uint32_t) ((l - lb_) * G + grp + 1), cs,
+                          host_alias_ ? host_alias_ + (size_t) l * g.n_expert : nullptr);
         // the host's doorbell: the routed rows for its CPU pool - none in the all-resident mode, where nothing waits on the
         // host inside the window (the device plans every group above)
         if (!all_resident_)

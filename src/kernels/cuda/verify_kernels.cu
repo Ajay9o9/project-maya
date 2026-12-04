@@ -552,10 +552,13 @@ namespace {
 // (its expert's first occurrence, the group's number and start, its rank in the group) from the ids in shared memory;
 // the serial one-thread form of the same loop took ~20 us a call on a 24-entry window (dependent global loads).
 constexpr int kPlanMaxEntries = 256;
+// zero-copy groups planned (an expert outside VRAM read from its pinned host copy): resident_plan_misses()
+__device__ unsigned long long g_zero_copy_groups;
+
 __global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
-                                     uint32_t ring) {
+                                     uint32_t ring, const unsigned long long* __restrict__ host) {
     __shared__ int32_t s_id[kPlanMaxEntries];
     __shared__ int32_t s_first[kPlanMaxEntries];
     __shared__ int s_bad;
@@ -565,7 +568,8 @@ __global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int
     for (int i = t; i < n; i += nt) {
         const int32_t e = ids[i];
         s_id[i] = e;
-        if (e < 0 || e >= n_expert || res[e] < 0) s_bad = 1;
+        // an expert outside VRAM is planned from its pinned host copy when the caller gave the host aliases
+        if (e < 0 || e >= n_expert || (res[e] < 0 && (host == nullptr || host[e] == 0))) s_bad = 1;
     }
     __syncthreads();
     if (s_bad) { if (t == 0) *skip = 0; return; }   // an expert not resident: the host plans this group
@@ -595,7 +599,12 @@ __global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int
         tok[st + rank] = i / k;
         if (i == f) {
             const int32_t slot = res[s_id[i]];
-            ptr[grp] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            if (slot >= 0) {
+                ptr[grp] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            } else {   // zero-copy: the grouped kernels read this expert over PCIe
+                ptr[grp] = host[s_id[i]];
+                atomicAdd(&g_zero_copy_groups, 1ull);
+            }
             start[grp] = st;
         }
     }
@@ -636,11 +645,16 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
 
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
-                   long long capx, uint32_t* skip, uint32_t ring, void* stream) {
+                   long long capx, uint32_t* skip, uint32_t ring, void* stream, const unsigned long long* host_layer) {
     if (n_entries > kPlanMaxEntries) { std::fprintf(stderr, "resident_plan: %d entries\n", n_entries); std::exit(1); }
     resident_plan_kernel<<<1, 64, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                              blob, plan, capx, skip, ring);
+                                                              blob, plan, capx, skip, ring, host_layer);
     check("resident_plan");
+}
+unsigned long long resident_plan_misses() {
+    unsigned long long v = 0;
+    cudaMemcpyFromSymbol(&v, g_zero_copy_groups, sizeof v);
+    return v;
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
     wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip);

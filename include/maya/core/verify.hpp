@@ -138,6 +138,10 @@ public:
     /// expert groups on the device and never waits on the host - no doorbell, no CPU or PCIe share, no per-layer host
     /// loop.  Before init; default false.
     void set_all_resident(bool on) { all_resident_ = on; }
+    /// Zero-copy misses: device-readable aliases of every expert's pinned host copy, [n_layers][n_expert] (0: none).
+    /// With them the all-resident graph runs even when some experts are outside VRAM: the device plan points such a
+    /// group at the host copy and the grouped kernels read it over PCIe - no doorbell, no host plan, no CPU share.
+    bool set_host_aliases(const std::vector<unsigned long long>& aliases, std::string& err);
     std::string profile_report();
 
 private:
@@ -165,6 +169,7 @@ private:
     bool record_window(int T, cudaStream_t cs, std::string& err);
     static constexpr int kProfPer = 32;              // stamps per layer
     bool all_resident_ = false;
+    unsigned long long* host_alias_ = nullptr;   ///< device table [n_layers][n_expert] (set_host_aliases)
     uint8_t* argmax_scratch_ = nullptr;   ///< argmax_rows' partials (the window's greedy pick)
     bool prof_on_ = false;
     unsigned long long* prof_ = nullptr;              // device: n_layers * kProfPer + 4 stamps
