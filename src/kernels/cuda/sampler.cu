@@ -507,6 +507,61 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
     }
 }
 
+// ---- the plain greedy argmax (no penalties, no bias) over many blocks: pass 1 takes the best of each of kArgmaxParts
+// contiguous slices of a row, pass 2 the best of the slices.  The order is sampler_greedy_kernel's - a larger logit
+// wins, an equal one goes to the lower id, -inf everywhere answers 0 - so the token is the same; 248,320 logits in one
+// 1,024-thread block were ~70 us a call, the bandwidth floor is ~1 us.
+constexpr int kArgmaxParts = 128;
+__device__ __forceinline__ bool better(float v, int i, float bv, int bi) { return v > bv || (v == bv && i < bi); }
+
+__global__ void __launch_bounds__(256) argmax_parts_kernel(const float* __restrict__ logits, int n_vocab,
+                                                           float* __restrict__ pv, int* __restrict__ pi) {
+    const int part = blockIdx.x, row = blockIdx.y;
+    const float* l = logits + (size_t) row * n_vocab;
+    const int chunk = (n_vocab + kArgmaxParts - 1) / kArgmaxParts;
+    const int lo = part * chunk, hi = min(n_vocab, lo + chunk);
+    float bv = __int_as_float(0xff800000);
+    int bi = n_vocab;
+    for (int v = lo + (int) threadIdx.x; v < hi; v += blockDim.x) {
+        const float s = l[v];
+        if (s > bv) { bv = s; bi = v; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+        const int oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+        if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < (int) (blockDim.x >> 5); ++w)
+            if (better(sv[w], si[w], bv, bi)) { bv = sv[w]; bi = si[w]; }
+        pv[(size_t) row * kArgmaxParts + part] = bv;
+        pi[(size_t) row * kArgmaxParts + part] = bi;
+    }
+}
+
+__global__ void argmax_final_kernel(const float* __restrict__ pv, const int* __restrict__ pi, int n_vocab,
+                                    int* __restrict__ out) {
+    const int row = blockIdx.x, lane = (int) threadIdx.x;   // one warp a row
+    float bv = __int_as_float(0xff800000);
+    int bi = n_vocab;
+    for (int k = lane; k < kArgmaxParts; k += 32) {
+        const float v = pv[(size_t) row * kArgmaxParts + k];
+        const int i = pi[(size_t) row * kArgmaxParts + k];
+        if (better(v, i, bv, bi)) { bv = v; bi = i; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+        const int oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+        if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) out[row] = bi < n_vocab ? bi : 0;
+}
+
 }  // namespace
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
@@ -578,6 +633,21 @@ void sample_verify(const float* logits, int n_tokens, int n_vocab, const Sampler
         logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, out, const_cast<SpecList*>(q),
         draft);
     spec_launched("sample_verify", stream);
+}
+
+uint64_t argmax_rows_scratch_bytes(int n_rows) { return (uint64_t) n_rows * kArgmaxParts * 8 + 64; }
+
+void argmax_rows(const float* logits, int n_rows, int n_vocab, int* out, void* scratch, void* stream) {
+    if (n_rows <= 0 || n_vocab <= 0) return;
+    float* pv = (float*) scratch;
+    int* pi = (int*) (pv + (size_t) n_rows * kArgmaxParts);
+    argmax_parts_kernel<<<dim3(kArgmaxParts, (unsigned) n_rows), 256, 0, (cudaStream_t) stream>>>(logits, n_vocab, pv, pi);
+    argmax_final_kernel<<<(unsigned) n_rows, 32, 0, (cudaStream_t) stream>>>(pv, pi, n_vocab, out);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "argmax_rows launch: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 
 }  // namespace maya::kernels

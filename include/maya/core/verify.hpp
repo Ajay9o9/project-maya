@@ -165,6 +165,7 @@ private:
     bool record_window(int T, cudaStream_t cs, std::string& err);
     static constexpr int kProfPer = 32;              // stamps per layer
     bool all_resident_ = false;
+    uint8_t* argmax_scratch_ = nullptr;   ///< argmax_rows' partials (the window's greedy pick)
     bool prof_on_ = false;
     unsigned long long* prof_ = nullptr;              // device: n_layers * kProfPer + 4 stamps
     std::vector<unsigned long long> prof_h_;

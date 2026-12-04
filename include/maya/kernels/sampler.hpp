@@ -47,6 +47,12 @@ struct SamplerParams {
 // recent tokens that row's pick follows, with any unused slots set to -1; only the last `p.penalty_last_n` of
 // each row are counted, and ids outside [0, n_vocab) are ignored.  Pass nullptr and 0 when no penalties apply.
 // A verify window's rows need DIFFERENT histories: row t follows the window's drafts 1..t (`penalty_rows`).
+/// The plain greedy pick of each row (no penalties, no bias): the same token as sample_tokens' greedy path - a larger
+/// logit wins, an equal one the lower id, -inf everywhere 0 - over many blocks.  `scratch`: argmax_rows_scratch_bytes(n_rows)
+/// of device memory the caller owns (one a stream: two concurrent calls must not share it).
+uint64_t argmax_rows_scratch_bytes(int n_rows);
+void argmax_rows(const float* logits, int n_rows, int n_vocab, int* out, void* scratch, void* stream);
+
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
 

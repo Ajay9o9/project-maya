@@ -259,6 +259,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         sh_bf16_ = b.take<uint16_t>(T * N); sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
+        argmax_scratch_ = b.take<uint8_t>(maya::kernels::argmax_rows_scratch_bytes((int) T));
         hist_snap_ = b.take<float>(T * HS);
     };
     Bump count;
@@ -823,10 +824,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        SamplerParams sp;
-        sp.greedy = true;
-        sp.temperature = 0.0f;
-        sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
+        argmax_rows(head_logits_, T, (int) n_vocab_, m_out_, argmax_scratch_, cs);   // sample_tokens' greedy token
     }
     stamp(g.n_layers, 1, 0);
     return true;
