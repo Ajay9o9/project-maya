@@ -71,7 +71,7 @@ __global__ void __launch_bounds__(256) gdn_ab_multi_kernel(const float* __restri
                                                            const float* __restrict__ dt,
                                                            const float* __restrict__ ssm_a, float* __restrict__ gate,
                                                            float* __restrict__ beta, int n, int h_v, int T) {
-    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= 2 * h_v) return;
     const bool is_beta = row >= h_v;
     const int r = is_beta ? row - h_v : row;
@@ -79,6 +79,7 @@ __global__ void __launch_bounds__(256) gdn_ab_multi_kernel(const float* __restri
     float acc[kVerifyMaxT];
 #pragma unroll
     for (int t = 0; t < kVerifyMaxT; ++t) acc[t] = 0.0f;
+#pragma unroll 8   // the lane's weight loads issued together (each iteration used to wait for its own); same order
     for (int j = lane; j < n / 8; j += 32) {
         const uint4 wv = __ldg(w4 + j);
 #pragma unroll
@@ -176,6 +177,113 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     if (n_keep != nullptr && n > 0) {
 #pragma unroll
         for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+    }
+}
+
+// gdn_step_norm_multi_kernel split by value columns: a block per (head, 32 columns), 4 a head - 4x the blocks (Qwen4-35B-A3B:
+// 128 for 32 heads; one block a head left 50 of an RTX 3090's 82 SMs idle).  The columns are independent through the
+// recurrence; only the output RMS norm spans the head.  The block's warp 0 holds exactly the columns warp cb of the
+// one-block kernel held, so its butterfly sum of oc^2 is that kernel's wsum[cb] bit for bit; it writes the unnormed oc
+// to y and wsum to a device buffer, and the head's LAST block to finish (a monotonic counter) adds the four in order and
+// scales y with the one-block kernel's expressions.  Every output and the state are bitwise gdn_step_norm_multi_kernel's.
+constexpr int SC = 32, CB = S / SC, GDN_MAX_HV = 64;
+// another block's write, read past this SM's L1 (published with __threadfence before the counter)
+__device__ __forceinline__ float gdn_ld_l2(const float* p) {
+#if defined(__HIPCC__)
+    return *reinterpret_cast<const volatile float*>(p);
+#else
+    return __ldcg(p);
+#endif
+}
+__device__ float g_gdn_ws[GDN_MAX_HV * kVerifyMaxT * CB];
+__device__ unsigned g_gdn_count[GDN_MAX_HV];
+
+__global__ void __launch_bounds__(SC * RG) gdn_step_norm_split_kernel(float* __restrict__ state,
+                                                                      const float* __restrict__ hbuf, int C,
+                                                                      const float* __restrict__ gate,
+                                                                      const float* __restrict__ beta,
+                                                                      const float* __restrict__ z,
+                                                                      const float* __restrict__ gamma, float eps,
+                                                                      float* __restrict__ y, int h_k, int h_v, int T,
+                                                                      const int32_t* __restrict__ n_keep, int t_out_begin) {
+    // every token's k, q, gate and beta staged up front, v in registers: the token loop is the recurrence alone, two
+    // barriers a token (kv and o each have their own exchange buffer) where the one-block kernel loads and waits 4x
+    __shared__ float sk[kVerifyMaxT][S], sq[kVerifyMaxT][S];
+    __shared__ float sg[kVerifyMaxT], sb[kVerifyMaxT];
+    __shared__ float red_kv[RG][SC], red_o[RG][SC];
+    __shared__ bool last;
+    const int head = blockIdx.x, cb = blockIdx.y;
+    const int lc = threadIdx.x, rg = threadIdx.y;
+    const int tid = rg * SC + lc;       // 0 .. S-1
+    const int col = cb * SC + lc;
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    const int n = n_keep ? *n_keep : T;
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    float vv[kVerifyMaxT];
+#pragma unroll
+    for (int t = 0; t < kVerifyMaxT; ++t) {
+        if (t >= n) break;
+        const float* ht = hbuf + (size_t) t * C;
+        sk[t][tid] = ht[qk + qh * S + tid];
+        sq[t][tid] = ht[qh * S + tid];
+        vv[t] = ht[2 * qk + head * S + col];
+    }
+    if (tid < n) {
+        sg[tid] = __expf(gate[(size_t) tid * h_v + head]);
+        sb[tid] = beta[(size_t) tid * h_v + head];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < kVerifyMaxT; ++t) {
+        if (t >= n) break;
+        const float g = sg[t];
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[t][rg * RPG + r], kv);
+        red_kv[rg][lc] = kv;
+        __syncthreads();
+        const float kv_col = red_kv[0][lc] + red_kv[1][lc] + red_kv[2][lc] + red_kv[3][lc];
+        const float delta = (vv[t] - g * kv_col) * sb[t];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[t][rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[t][rg * RPG + r], o);
+        }
+        red_o[rg][lc] = o;
+        __syncthreads();   // (red_kv is free again: every thread read it before writing red_o)
+        if (t < t_out_begin || rg != 0) continue;   // warp 0 (rg 0) holds the block's 32 columns' outputs
+        const float oc = (red_o[0][lc] + red_o[1][lc] + red_o[2][lc] + red_o[3][lc]) * rsqrtf((float) S);
+        float sq_part = oc * oc;
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        if (lc == 0) g_gdn_ws[((size_t) head * kVerifyMaxT + t) * CB + cb] = sq_part;
+        y[(size_t) t * value_dim + head * S + col] = oc;   // unnormed: the head's last block scales it
+    }
+    if (n_keep != nullptr && n > 0) {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+    }
+    if (t_out_begin >= n) return;   // no outputs (the commit replay): no norm
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) last = atomicAdd(&g_gdn_count[head], 1u) % (unsigned) CB == (unsigned) CB - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int t = t_out_begin; t < n; ++t) {
+        const float* ws = g_gdn_ws + ((size_t) head * kVerifyMaxT + t) * CB;
+        const float ss = gdn_ld_l2(ws) + gdn_ld_l2(ws + 1) + gdn_ld_l2(ws + 2) + gdn_ld_l2(ws + 3);
+        const float scale = rsqrtf(ss / (float) S + eps);
+        float* yt = y + (size_t) t * value_dim + head * S;
+        const float oc = gdn_ld_l2(yt + tid);
+        const float zz = z[(size_t) t * value_dim + head * S + tid];
+        yt[tid] = oc * scale * gamma[tid] * (1.0f / (1.0f + __expf(-zz)));
     }
 }
 
@@ -403,7 +511,8 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         std::fprintf(stderr, "gdn_ab_multi: invalid arguments\n");
         std::exit(1);
     }
-    gdn_ab_multi_kernel<<<(unsigned) ((2 * h_v + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+    // 2 rows (warps) a block: Qwen4-35B-A3B's 64 rows on 32 SMs, not 8 (9.1 us a window on an RTX 3090)
+    gdn_ab_multi_kernel<<<(unsigned) ((2 * h_v + 1) / 2), 64, 0, (cudaStream_t) stream>>>(
         x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
     check("gdn_ab_multi");
 }
@@ -416,8 +525,13 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
         std::exit(1);
     }
-    gdn_step_norm_multi_kernel<<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(
-        state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+    static const bool split = [] { const char* e = std::getenv("MAYA_GDN_SPLIT"); return !(e && e[0] == '0'); }();
+    if (split && h_v <= GDN_MAX_HV)   // 4 blocks a head (bitwise the one-block kernel); MAYA_GDN_SPLIT=0: one a head
+        gdn_step_norm_split_kernel<<<dim3((unsigned) h_v, CB), dim3(SC, RG), 0, (cudaStream_t) stream>>>(
+            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+    else
+        gdn_step_norm_multi_kernel<<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(
+            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
     check("gdn_step_norm_multi");
 }
 
