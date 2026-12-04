@@ -10,6 +10,7 @@
 #include "maya/kernels/cpu/expert_layout.hpp"
 #include "maya/kernels/bf16_gemv.hpp"
 #include "maya/kernels/native_router.hpp"
+#include "maya/kernels/router_top10.hpp"
 #include "maya/kernels/native_moe.hpp"
 #include "maya/kernels/cpu/expert.hpp"
 #include "maya/kernels/elementwise.hpp"
@@ -622,11 +623,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
         // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (MAYA_DEC_BATCH=0: old)
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
-        if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
+        if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled()) {
             try {
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-                native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                // the fused top-10 is canonical-512x10 only; any other shape (Qwen4-35B-A3B: 8 of 256) takes the generic
+                // top-k, the kernel moe_route itself falls back to - one launch for the window instead of one a token
+                if (NE == 512 && K == 10) native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                else router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else
         for (int t = tb; t < te; ++t) {
