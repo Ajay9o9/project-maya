@@ -627,9 +627,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-                // the fused top-10 is canonical-512x10 only; any other shape (Qwen4-35B-A3B: 8 of 256) takes the generic
-                // top-k, the kernel moe_route itself falls back to - one launch for the window instead of one a token
-                if (NE == 512 && K == 10) native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                // the fused top-k (llama.cpp's topk-moe contract) where it is instantiated - 512 x 10, 256 x 8 (Qwen4-35B-A3B) -
+                // else the generic top-k, moe_route's own fallback; one launch for the window either way
+                if (native_router_topk_supported((int) NE, (int) K))
+                    native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
                 else router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else

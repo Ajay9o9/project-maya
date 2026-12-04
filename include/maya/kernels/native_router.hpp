@@ -16,4 +16,8 @@ bool native_router_enabled();
 void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream);
 /// n_tok rows at once (logits [n,512], ids/weights [n,10]); each row exactly as the single call.
 void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream);
+/// The same contract for the shapes it is instantiated for (native_router_topk_supported): 512 experts / top 10 (the calls
+/// above) and 256 / top 8 (Qwen4-35B-A3B).  n_tok rows, logits [n,E], ids/weights [n,k].
+bool native_router_topk_supported(int n_expert, int k);
+void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream);
 }
