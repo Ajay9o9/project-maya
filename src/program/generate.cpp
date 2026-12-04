@@ -4693,6 +4693,9 @@ static int glm_pack_generate(const Options& o) {
 // The qwen4exp geometry of the model file given to --native (every field from its own metadata:
 // maya::core::geometry_from_gguf), else the canonical Qwen3.8-Flash-Next defaults.  A GGUF of another
 // architecture keeps the defaults: the GLM check further down names the right runner for it.
+// set once the expert cache holds every (layer, expert) pair; the verify window then keeps its activations on the GPU
+static bool g_all_experts_resident = false;
+
 static maya::core::ModelGeometry file_geometry(const std::string& gguf_path) {
     static std::string cached_path;
     static maya::core::ModelGeometry cached;
@@ -6309,6 +6312,11 @@ int main(int argc, char** argv) {
         mem_mark("the profile fill");
         std::fprintf(stderr, "maya generate: pre-filled %lld of %lld slots from the profile; slot 0 verified\n",
                      (long long) prefilled, (long long) want);
+        // every (layer, expert) pair in VRAM - the profile policy never evicts - so no routed expert can miss: the CPU
+        // pool never computes one, and the verify window need not publish its activations to the host
+        g_all_experts_resident = prefilled == (int64_t) g.n_layers * (int64_t) g.n_expert;
+        if (g_all_experts_resident)
+            std::fprintf(stderr, "maya generate: every routed expert is resident - the CPU pool is idle\n");
     }
 
     if (o.resident_cpu_experts) {
@@ -7348,6 +7356,10 @@ int main(int argc, char** argv) {
                           " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
             std::fprintf(stderr, "maya serve: layer split: layers %s, one hand-off per window\n", plan_s.c_str());
         }
+        // all resident: the window plans its expert groups on the device and never waits on the host (MAYA_ALL_RESIDENT=0:
+        // the host handshake as before)
+        ver.set_all_resident(g_all_experts_resident && [] { const char* v = std::getenv("MAYA_ALL_RESIDENT");
+                                                             return v == nullptr || std::atoi(v) != 0; }());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err) ||
             !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "maya serve: %s\n", err.c_str());
@@ -9259,6 +9271,8 @@ int main(int argc, char** argv) {
         vh.blob = thits.blob;
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
         vh.n_slots = xcache.slots();
+        ver.set_all_resident(g_all_experts_resident && [] { const char* v = std::getenv("MAYA_ALL_RESIDENT");
+                                                             return v == nullptr || std::atoi(v) != 0; }());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;

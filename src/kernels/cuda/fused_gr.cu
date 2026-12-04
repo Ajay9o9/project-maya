@@ -206,15 +206,20 @@ __global__ void __launch_bounds__(THREADS) gr_norm_multi_kernel(GrMulti m) {
 // Step 2 of `gr_down_kernel` for T tokens.  One warp per row (so each lane accumulates the same chunks in the
 // same order as the single-token kernel); per tile the lane's 10 weight chunks are loaded BEFORE the activation
 // tile is staged, so the DRAM and L2 traffic are in flight together.
-template <class G>
-__global__ void __launch_bounds__(THREADS) gr_down_multi_kernel(GrMulti m) {
-    constexpr int D = G::D, DOWN_BLOCKS = G::DOWN_BLOCKS, TILE = G::TILE, TQ = G::TQ;
+// RW rows (one a warp) a block.  The rows are the LR down rows, then the HC inject rows: with RW = 8 on Qwen3.8 that is
+// the earlier layout (LR / 8 down blocks, then one block whose first HC warps are the inject rows); a smaller RW only
+// spreads the same rows over more blocks - each lane accumulates the same chunks in the same order, so every output is
+// bitwise the same - which a narrow hc_lr (Qwen4-35B-A3B: 256 rows, 33 blocks at RW 8) needs to keep the GPU busy.
+template <class G, int RW>
+__global__ void __launch_bounds__(RW * 32) gr_down_multi_kernel(GrMulti m) {
+    constexpr int D = G::D, LR = G::LR, TILE = G::TILE, TQ = G::TQ, NT = RW * 32;
     extern __shared__ __align__(16) float tile[];   // [T][TILE]
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = m.T;
-    const bool inject_block = blockIdx.x == DOWN_BLOCKS;
-    const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
-    const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC));
+    const int r = blockIdx.x * RW + warp;            // LR down rows, then the HC inject rows
+    const bool inject_block = r >= LR;
+    const int row = inject_block ? r - LR : r;
+    const bool active = !(inject_block && (m.a[0].w_inject == nullptr || row >= HC));
     const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * D;
     const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
     float acc[kFusedGrMaxT];
@@ -229,7 +234,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_multi_kernel(GrMulti m) {
         __syncthreads();                                   // the previous tile is consumed
         const float4* src4 = reinterpret_cast<const float4*>(m.xn);
         float4* tile4 = reinterpret_cast<float4*>(tile);
-        for (int i = t; i < T * (TILE / 4); i += THREADS) {
+        for (int i = t; i < T * (TILE / 4); i += NT) {
             const int k = i / (TILE / 4), off = i - k * (TILE / 4);
             tile4[i] = src4[((size_t) k * D + base) / 4 + off];
         }
@@ -316,17 +321,11 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     }
 }
 
-template <class G>
-void read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, cudaStream_t st, unsigned long long* stamp_buf,
-                int stamp_i0) {
-    constexpr int D = G::D, DOWN_BLOCKS = G::DOWN_BLOCKS, TILE = G::TILE, UPM_BLOCKS = G::UPM_BLOCKS;
-    void* stream = (void*) st;
-    GrMulti m;
-    for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
-    m.xn = xn_scratch;
-    m.T = n_tok;
-    gr_norm_multi_kernel<G><<<n_tok, THREADS, 0, st>>>(m);
-    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
+// gr_down_multi_kernel<G, RW>'s launch: the shared-memory opt-in and the token chunking are per device and per instance
+template <class G, int RW>
+void launch_down(const FusedGrArgs* a, GrMulti& m, int n_tok, float* xn_scratch, cudaStream_t st) {
+    constexpr int D = G::D, TILE = G::TILE, ROWS = G::LR + HC;
+    const unsigned blocks = (unsigned) ((ROWS + RW - 1) / RW);
     // the shared-memory opt-in is a per-DEVICE setting: once per device, not once per process (a layer split
     // runs this kernel on two cards)
     static bool attr[64] = {};
@@ -339,21 +338,18 @@ void read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, cudaStream_t
         cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
         int want = (int) (kFusedGrMaxT * TILE * sizeof(float));
         if (optin > 0 && want > optin) want = optin;
-        cudaFuncSetAttribute(gr_down_multi_kernel<G>, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
+        cudaFuncSetAttribute(gr_down_multi_kernel<G, RW>, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
         cudaGetLastError();      // drop any error the attempt left behind
-        // Turing port: the down kernel stages n_tok*TILE floats of dynamic shared memory - 80 KB at the full
-        // 8 tokens.  A card whose opt-in is below that (Turing: 64 KB, so 7+ tokens fail to launch as
-        // "invalid argument") processes the tokens in slices that fit; a card that reports no opt-in gets what
-        // fits the 48 KB default (4 tokens of the CUDA tile; all 8 of HIP's smaller tile).  The down kernel's
-        // outputs (lo, inject_out) are strictly per-token, so the chunk boundaries are safe, and the up kernel
-        // below still sees every token of the batch in one launch.
+        // Turing port: the down kernel stages n_tok*TILE floats of dynamic shared memory.  A card whose opt-in is below
+        // that processes the tokens in slices that fit (the outputs, lo and inject_out, are strictly per token, so the
+        // chunk boundaries are safe); one that reports no opt-in gets what fits the 48 KB default.
         const int capacity = (optin > 0 ? optin : 48 * 1024) / (int) (TILE * sizeof(float));
         chunk[dev] = capacity < 1 ? 1 : (capacity > kFusedGrMaxT ? kFusedGrMaxT : capacity);
         attr[dev] = true;
     }
     const int chunk_tok = (dev >= 0 && dev < 64 && chunk[dev]) ? chunk[dev] : kFusedGrMaxT;
     if (chunk_tok >= n_tok) {
-        gr_down_multi_kernel<G><<<DOWN_BLOCKS + 1, THREADS, (size_t) n_tok * TILE * sizeof(float), st>>>(m);
+        gr_down_multi_kernel<G, RW><<<blocks, RW * 32, (size_t) n_tok * TILE * sizeof(float), st>>>(m);
     } else {
         for (int c0 = 0; c0 < n_tok; c0 += chunk_tok) {
             const int ct = n_tok - c0 < chunk_tok ? n_tok - c0 : chunk_tok;
@@ -361,8 +357,36 @@ void read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, cudaStream_t
             c.xn = xn_scratch + (size_t) c0 * D;
             c.T = ct;
             for (int k = 0; k < ct; ++k) c.a[k] = a[c0 + k];
-            gr_down_multi_kernel<G><<<DOWN_BLOCKS + 1, THREADS, (size_t) ct * TILE * sizeof(float), st>>>(c);
+            gr_down_multi_kernel<G, RW><<<blocks, RW * 32, (size_t) ct * TILE * sizeof(float), st>>>(c);
         }
+    }
+}
+
+// rows a block for the down kernel: Qwen3.8's 8 (its layout as it was); a narrower hc_lr spreads its rows over more
+// blocks - 4 for Qwen4-35B-A3B (260 rows in 65 blocks), measured best of 1/2/4/8 on an RTX PRO 5000: 8.37 against 8.62 ms
+// a 3-token window at 8, 8.78 at 2, 8.90 at 1.  MAYA_GR_DOWN_ROWS = 1, 2, 4 or 8 overrides it.
+int down_rows(int lr) {
+    static const int env = [] { const char* v = std::getenv("MAYA_GR_DOWN_ROWS"); return v ? std::atoi(v) : 0; }();
+    if (env == 1 || env == 2 || env == 4 || env == 8) return env;
+    return lr >= 320 ? 8 : 4;
+}
+
+template <class G>
+void read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, cudaStream_t st, unsigned long long* stamp_buf,
+                int stamp_i0) {
+    constexpr int UPM_BLOCKS = G::UPM_BLOCKS;
+    void* stream = (void*) st;
+    GrMulti m;
+    for (int t = 0; t < n_tok; ++t) m.a[t] = a[t];
+    m.xn = xn_scratch;
+    m.T = n_tok;
+    gr_norm_multi_kernel<G><<<n_tok, THREADS, 0, st>>>(m);
+    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
+    switch (down_rows(G::LR)) {
+        case 1: launch_down<G, 1>(a, m, n_tok, xn_scratch, st); break;
+        case 2: launch_down<G, 2>(a, m, n_tok, xn_scratch, st); break;
+        case 4: launch_down<G, 4>(a, m, n_tok, xn_scratch, st); break;
+        default: launch_down<G, 8>(a, m, n_tok, xn_scratch, st); break;
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
     gr_up_multi_kernel<G><<<UPM_BLOCKS, THREADS, 0, st>>>(m);

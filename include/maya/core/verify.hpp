@@ -134,6 +134,10 @@ public:
     int64_t windows = 0;
     /// MAYA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.
+    /// Every routed expert resident in VRAM (the expert cache holds every pair and never evicts): the window plans its
+    /// expert groups on the device and never waits on the host - no doorbell, no CPU or PCIe share, no per-layer host
+    /// loop.  Before init; default false.
+    void set_all_resident(bool on) { all_resident_ = on; }
     std::string profile_report();
 
 private:
@@ -160,6 +164,7 @@ private:
     bool capture_commit(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
     static constexpr int kProfPer = 32;              // stamps per layer
+    bool all_resident_ = false;
     bool prof_on_ = false;
     unsigned long long* prof_ = nullptr;              // device: n_layers * kProfPer + 4 stamps
     std::vector<unsigned long long> prof_h_;
