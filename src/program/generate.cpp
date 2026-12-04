@@ -5761,9 +5761,21 @@ int main(int argc, char** argv) {
             o.mtp.clear();
         }
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
-        // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned,
-        // so it always sees the canonical geometry; `static` because MtpDrafter keeps a reference
-        static const maya::core::ModelGeometry draft_geometry{};
+        // the draft layer is the model file's geometry (Qwen4-35B-A3B: n_embd 2048, ...) with the MTP head's own expert
+        // count: experts.txt's n_expert when the drafter declares one, else the canonical 512 - a pruned target (the Qwen
+        // Coder) keeps the full head; `static` because MtpDrafter keeps a reference
+        static const maya::core::ModelGeometry draft_geometry = [&o] {
+            maya::core::ModelGeometry d = file_geometry(o.native_preset);
+            d.n_expert = maya::core::ModelGeometry{}.n_expert;
+            if (std::ifstream em(o.mtp + "/experts.txt"); em) {
+                std::string line, k;
+                while (std::getline(em, line)) {
+                    std::istringstream is(line);
+                    if (is >> k && k == "n_expert") is >> d.n_expert;
+                }
+            }
+            return d;
+        }();
 #if !defined(MAYA_USE_HIP)
         // an on-demand vision encoder (it runs on the first GPU): a drafter there can lend its experts' VRAM too,
         // when the expert cache alone cannot hold the encoder (nothing drafts while a picture is read)

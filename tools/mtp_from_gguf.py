@@ -1,8 +1,15 @@
 """tools/mtp_from_gguf.py - the MTP draft layer's runtime files (what tools/mtp_rt.py writes) straight from a qwen4exp
-GGUF that ships its NextN block (nextn_predict_layers 1: CYBER-FROST-3.8-PS's blk.48), so drafting needs no second
-download.
+GGUF that ships its NextN block (nextn_predict_layers 1: CYBER-FROST-3.8-PS's blk.48, Qwen4-35B-A3B's blk.40), so
+drafting needs no second download.
 
-    python tools/mtp_from_gguf.py --gguf <model>.gguf --out <pack>/mtp
+    python tools/mtp_from_gguf.py --gguf <model>.gguf --out <pack>/mtp [--experts native|q2_0] [--hnorm stream|joint]
+
+The geometry (n_embd, the expert width and count, the hyper-connection streams) is the file's own.  --experts native
+keeps the GGUF's expert rows as they are (gate rows, up rows, down rows: native_expert_grouped's blob, declared in
+experts.txt) - the default where the engine has a kernel for their type (the K-quants and i-quants); q2_0 requantizes
+them to 2 bits as before.  Qwen4 GGUFs (llama.cpp conversion/qwen4exp.py) write hc_*_down_inject as one [down | inject]
+weight: it is split here.  --hnorm stream normalizes the hidden input once per hyper-connection stream, as llama.cpp's
+qwen4exp graph does (the default for such files); joint keeps one norm over all streams (the earlier files' default).
 
 The block's tensors are dequantized (gguf-py) and written as the drafter reads them (src/core/mtp.cpp):
   experts.bin   the 512 routed experts as Q2_0 blobs (gate/up rows interleaved, then down; codes, then scales) - the
@@ -32,7 +39,8 @@ from gguf.quants import dequantize  # noqa: E402
 
 from mtp_rt import blob_of, q8_0  # noqa: E402  (the runtime layout, ggml's Q8_0 rounding)
 
-H, FF, NE, HC = 2560, 640, 512, 4
+H, FF, NE, HC = 2560, 640, 512, 4   # Qwen3.8-Flash-Next's; main() takes the file's own
+NATIVE_TYPES = set(range(10, 15)) | set(range(16, 24)) | {29}   # the types native_expert_grouped has kernels for
 
 
 def q2_0(w: np.ndarray) -> np.ndarray:
@@ -74,8 +82,13 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--eh-order", choices=("emb-first", "hidden-first"), default="emb-first")
     ap.add_argument("--input-norms-plus-one", action="store_true")
+    ap.add_argument("--experts", choices=("auto", "native", "q2_0"), default="auto",
+                    help="native: the GGUF's own expert rows; q2_0: requantized to 2 bits; auto: native where supported")
+    ap.add_argument("--hnorm", choices=("auto", "stream", "joint"), default="auto",
+                    help="the hidden input's norm: per hyper-connection stream (llama.cpp's qwen4exp graph) or joint")
     a = ap.parse_args()
     t0 = time.time()
+    global H, FF, NE, HC
     r = gguf.GGUFReader(a.gguf)
     arch = str(bytes(r.fields["general.architecture"].parts[-1]), "utf-8")
     kv = lambda k: int(r.fields[f"{arch}.{k}"].parts[-1][0]) if f"{arch}.{k}" in r.fields else None  # noqa: E731
@@ -85,6 +98,10 @@ def main() -> int:
         return 2
     b = blocks - nextn
     tens = {t.name: t for t in r.tensors}
+    H, FF, NE = kv("embedding_length"), kv("expert_feed_forward_length"), kv("expert_count")
+    HC = kv("hyper_connection.count") or 4
+    merged = f"blk.{b}.hc_attn_down_inject.weight" in tens
+    hnorm = a.hnorm if a.hnorm != "auto" else ("stream" if merged else "joint")
 
     def f32(name: str) -> np.ndarray:
         t = tens[f"blk.{b}.{name}"]
@@ -96,18 +113,45 @@ def main() -> int:
     # ---- the experts: per expert, so the whole block never sits in RAM as float32
     gate_t, up_t, down_t = (tens[f"blk.{b}.ffn_{k}_exps.weight"] for k in ("gate", "up", "down"))
     raw = [np.asarray(t.data) for t in (gate_t, up_t, down_t)]
-    with open(out / "experts.bin.tmp", "wb") as f:
-        for e in range(NE):
+    gu_type, d_type = int(gate_t.tensor_type), int(down_t.tensor_type)
+    native_ok = gu_type == int(up_t.tensor_type) and gu_type in NATIVE_TYPES and (d_type in NATIVE_TYPES or d_type == 6)
+    if a.experts == "native" and not native_ok:
+        print(f"--experts native: no native kernel for gate/up type {gu_type}, down type {d_type} (use a K-quant file)")
+        return 2
+    native = a.experts == "native" or (a.experts == "auto" and native_ok)
+    blob = 0
+    if native:   # the GGUF's rows unchanged: expert e's gate rows, then its up rows, then its down rows
+        rows = [np.ascontiguousarray(x).reshape(NE, -1) for x in raw]
+        blob = sum(x.shape[1] for x in rows)
+        with open(out / "experts.bin.tmp", "wb") as f:
+            for e in range(NE):
+                for x in rows:
+                    f.write(x[e].tobytes())
+        (out / "experts.txt").write_text(
+            f"format native\ngu_type {gu_type}\nd_type {d_type}\nn_expert {NE}\nn_embd {H}\nn_ff {FF}\n"
+            f"blob_bytes {blob}\nhnorm {hnorm}\n", encoding="utf-8")
+    else:
+        (out / "experts.txt").write_text(f"format s2\nhnorm {hnorm}\n", encoding="utf-8")
+    with open(out / "experts.bin.tmp", "ab" if native else "wb") as f:
+        for e in (range(0) if native else range(NE)):
             g = dequantize(raw[0][e], gate_t.tensor_type).reshape(FF, H)
             u = dequantize(raw[1][e], up_t.tensor_type).reshape(FF, H)
             d = dequantize(raw[2][e], down_t.tensor_type).reshape(H, FF)
             gu = q2_0(np.concatenate([g, u], axis=0)).reshape(2 * FF, H // 64 * 18)
             dn = q2_0(d).reshape(H, FF // 64 * 18)
-            f.write(blob_of(gu, dn))
+            f.write(blob_of(gu, dn, H, FF))
             if (e + 1) % 128 == 0:
                 print(f"  experts {e + 1}/{NE} ({time.time() - t0:.0f} s)", flush=True)
     (out / "experts.bin.tmp").replace(out / "experts.bin")
     # ---- the rest, by the drafter's names
+    def pair(merged_name: str, a_name: str, b_name: str):
+        """[a | b] merged along the output rows (llama.cpp's create_merged): (a, b), b being the last HC rows."""
+        if f"blk.{b}.{merged_name}" in tens:
+            m = f32(merged_name)
+            return m[:-HC], m[-HC:]
+        return f32(a_name), f32(b_name)
+    hc_attn_down, hc_attn_inject = pair("hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight")
+    hc_ffn_down, hc_ffn_inject = pair("hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight")
     eh = f32("nextn.eh_proj.weight")                     # (H, 2H): rows out, columns in
     emb, hid = (eh[:, :H], eh[:, H:]) if a.eh_order == "emb-first" else (eh[:, H:], eh[:, :H])
     plus = 1.0 if a.input_norms_plus_one else 0.0
@@ -122,13 +166,13 @@ def main() -> int:
         ("self_attn.q_norm.weight", "f32", f32("attn_q_norm.weight")),
         ("self_attn.k_norm.weight", "f32", f32("attn_k_norm.weight")),
         ("attn_hyper_connection.hc_norm.weight", "f32", f32("hc_attn_norm.weight")),
-        ("attn_hyper_connection.input_mix_weight_down.weight", "bf16", f32("hc_attn_down.weight")),
+        ("attn_hyper_connection.input_mix_weight_down.weight", "bf16", hc_attn_down),
         ("attn_hyper_connection.input_mix_weight_up.weight", "bf16", f32("hc_attn_up.weight")),
-        ("attn_hyper_connection.block_inject_weight.weight", "bf16", f32("hc_attn_inject.weight")),
+        ("attn_hyper_connection.block_inject_weight.weight", "bf16", hc_attn_inject),
         ("mlp_hyper_connection.hc_norm.weight", "f32", f32("hc_ffn_norm.weight")),
-        ("mlp_hyper_connection.input_mix_weight_down.weight", "bf16", f32("hc_ffn_down.weight")),
+        ("mlp_hyper_connection.input_mix_weight_down.weight", "bf16", hc_ffn_down),
         ("mlp_hyper_connection.input_mix_weight_up.weight", "bf16", f32("hc_ffn_up.weight")),
-        ("mlp_hyper_connection.block_inject_weight.weight", "bf16", f32("hc_ffn_inject.weight")),
+        ("mlp_hyper_connection.block_inject_weight.weight", "bf16", hc_ffn_inject),
         ("hyper_connection_mixer.hc_norm.weight", "f32", f32("nextn.hc_head_norm.weight")),
         ("hyper_connection_mixer.input_mix_weight_down.weight", "bf16", f32("nextn.hc_head_down.weight")),
         ("hyper_connection_mixer.input_mix_weight_up.weight", "bf16", f32("nextn.hc_head_up.weight")),
@@ -154,7 +198,8 @@ def main() -> int:
             lines.append(f"{name} {kind} {rows} {cols} {off} {len(raw_b)}")
             off += len(raw_b)
     (out / "dense.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"MTP draft layer from blk.{b} of {Path(a.gguf).name}: experts.bin {(out / 'experts.bin').stat().st_size} B, "
+    print(f"MTP draft layer from blk.{b} of {Path(a.gguf).name} (n_embd {H}, {NE} experts x {FF}, experts "
+          f"{'native ' + str(gu_type) + '/' + str(d_type) if native else 'q2_0'}, hnorm {hnorm}): experts.bin {(out / 'experts.bin').stat().st_size} B, "
           f"dense.bin {off} B, {len(lines)} tensors -> {out} ({time.time() - t0:.0f} s)")
     return 0
 

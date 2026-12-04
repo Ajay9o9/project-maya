@@ -115,4 +115,11 @@ void moe_hit_grouped_s2_cpu_order(const uint8_t* blob_base, const int32_t* slot_
                                  const uint8_t* x_q8_0, void* scratch, float* out, void* stream,
                                  const float* x_scales, float* gate_up_trace = nullptr);
 
+/// The Q2_0 expert blob's geometry for every kernel here: n_embd and the expert width, multiples of 64, at most Qwen3.8-
+/// Flash-Next's 2560 / 640 (its own until set; Qwen4-35B-A3B's MTP drafter is 2048 / 512).  Before the first launch, on
+/// every device.  false: a geometry these kernels cannot hold.
+bool s2_set_geometry(int n_embd, int n_ff);
+/// One expert's blob at that geometry: gate/up and down codes, then their fp16 scales (cpu::BLOB at 2560 / 640).
+uint64_t s2_blob_bytes(int n_embd, int n_ff);
+
 }  // namespace maya::kernels

@@ -43,9 +43,10 @@ __device__ __forceinline__ float warp_sum(float value) {
 }
 template<int BlockSize>
 __global__ void norm(const float* input, const float* __restrict__ gamma, float* output,
-                     int n_cols, float epsilon) {
+                     int n_cols, float epsilon, int gamma_groups = 1) {
     const int tid = threadIdx.x;
     const std::size_t row_offset = std::size_t(blockIdx.x) * n_cols;
+    gamma += std::size_t(blockIdx.x % gamma_groups) * n_cols;   // grouped: row r takes the weight's slice r % groups
     input += row_offset; output += row_offset;
     float partial = 0.0f;
     for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize) {
@@ -124,4 +125,21 @@ void native_qsa_gate_apply(const float* attn, const float* q_full, float* output
     gate<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, q_full, output, n_head, head_dim);
     check_launch();
 }
+void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* output,
+                                 int n_cols, int n_groups, int n_rows, float epsilon, void* stream) {
+    if (n_groups < 1 || n_rows % n_groups != 0)
+        throw std::invalid_argument("native QSA grouped norm requires rows to be whole groups");
+    const auto count = elements(n_cols, n_rows);
+    if (!std::isfinite(epsilon) || epsilon < 0.0f)
+        throw std::invalid_argument("native QSA requires finite nonnegative epsilon");
+    buffers(input, count * 4, gamma, std::size_t(n_cols) * n_groups * 4, output, stream);
+    if (n_cols < 1024)
+        norm<256><<<unsigned(n_rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon,
+                                                                                    n_groups);
+    else
+        norm<1024><<<unsigned(n_rows), 1024, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon,
+                                                                                      n_groups);
+    check_launch();
+}
+
 } // namespace maya::kernels

@@ -20,6 +20,11 @@ bool native_qsa_enabled();
 // Pinned 256-thread (width<1024) or 1024-thread XOR reduction, (scale*x)*gamma.
 void native_qsa_rms_norm_weighted(const float* input, const float* gamma, float* output,
                                   int n_cols, int n_rows, float epsilon, void* stream);
+// The same per row, with gamma[n_cols * n_groups]: row r is scaled by gamma's slice r % n_groups (rows are whole
+// groups).  The Qwen4 MTP block's hidden norm: one RMS per hyper-connection stream, each with its own [n_embd] weight -
+// llama.cpp's build_norm over reshape_3d(h, n_embd, hc, n_tokens) (src/models/qwen4exp.cpp).
+void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* output,
+                                 int n_cols, int n_groups, int n_rows, float epsilon, void* stream);
 
 // attn/output [head_dim,n_head]; q_full [2*head_dim,n_head], each row is
 // [query channels, gate channels]. Output is attn*sigmoid(second-half gate).

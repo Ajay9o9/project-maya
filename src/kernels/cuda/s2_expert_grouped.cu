@@ -31,16 +31,29 @@ namespace {
 // THE BLOB'S OWN GEOMETRY, from `include/maya/kernels/cpu/expert.hpp`.  Restated as literals because that
 // header is the CPU path's and this file must not silently follow it if the two ever disagree: the sizes below
 // are what the CPU kernel's indexing computes, and `moe_hit_parity` compares the two end to end.
-constexpr int H = 2560;
-constexpr int FF = 640;
+// H (n_embd) and FF (the expert width) are the model's: s2_set_geometry() sets them before the first launch (Qwen3.8-
+// Flash-Next's 2560 / 640 until then; Qwen4-35B-A3B's MTP drafter 2048 / 512).  Host code reads the host copy and
+// kernels the __constant__ one, under the same names, so every expression keeps its form; shared arrays are sized for
+// the largest (H_MAX, FF_MAX) and use a prefix.
+struct S2Geo { int H, FF; };
+__constant__ S2Geo d_s2_geo = {2560, 640};
+S2Geo h_s2_geo = {2560, 640};
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#define S2_GEO d_s2_geo
+#else
+#define S2_GEO h_s2_geo
+#endif
+#define H (S2_GEO.H)
+#define FF (S2_GEO.FF)
+constexpr int H_MAX = 2560, FF_MAX = 640;
 constexpr int QK = 64;                       // Q2_0's group: one fp16 scale per 64 weights
-constexpr int ROW_GU = H / 4;                // 640 B of codes per gate/up row (2 bits per element)
-constexpr int ROW_D = FF / 4;                // 160 B per down row
-constexpr int SC_GU = H / QK;                // 40 fp16 scales per gate/up row
-constexpr int SC_D = FF / QK;                // 10 per down row
-constexpr size_t O_D_CODES = (size_t) 2 * FF * ROW_GU;
-constexpr size_t O_GU_SCALES = O_D_CODES + (size_t) H * ROW_D;
-constexpr size_t O_D_SCALES = O_GU_SCALES + (size_t) 2 * FF * SC_GU * 2;
+#define ROW_GU (H / 4)                       // 640 B of codes per gate/up row (2 bits per element) at H 2560
+#define ROW_D (FF / 4)                       // 160 B per down row at FF 640
+#define SC_GU (H / QK)                       // 40 fp16 scales per gate/up row
+#define SC_D (FF / QK)                       // 10 per down row
+#define O_D_CODES ((size_t) 2 * FF * ROW_GU)
+#define O_GU_SCALES (O_D_CODES + (size_t) H * ROW_D)
+#define O_D_SCALES (O_GU_SCALES + (size_t) 2 * FF * SC_GU * 2)
 
 __device__ __forceinline__ float f16_at(const uint8_t* p) {
     return __half2float(__ushort_as_half((uint16_t) (p[0] | (p[1] << 8))));
@@ -244,7 +257,7 @@ __global__ void cpu_order_projection_kernel(const uint8_t* blob_base, const int3
                                               const int32_t* destinations, long long blob_bytes,
                                               const uint8_t* xq, const float* xs, const float* hx,
                                               float* out, int n_hits) {
-    constexpr int rows_per_hit = DOWN ? H : 2 * FF;
+    const int rows_per_hit = DOWN ? H : 2 * FF;
     const int row = blockIdx.x * (blockDim.x / 8) + threadIdx.x / 8;
     if (row >= n_hits * rows_per_hit) return;
     const int h = row / rows_per_hit;
@@ -511,7 +524,7 @@ namespace {
 // every entry of the group (a token routed to that expert) computed from ONE read of each row.  Per entry the
 // arithmetic is `row_dot_s2_q8`'s, chunk by chunk in the same lane order, so every entry is bitwise the per-entry
 // hit kernel's.
-constexpr int GU_CHUNKS = (H / 32 + 31) / 32;   // 3: chunks of a gate/up row per lane (80 chunks / 32 lanes)
+constexpr int GU_CHUNKS = (H_MAX / 32 + 31) / 32;   // 3: the most chunks of a gate/up row a lane holds (80 / 32 lanes)
 constexpr int GMAX = 8;                          // entries per group (tokens routed to one expert in a window)
 constexpr int GU_ROWS = 32;                      // gate/up rows per block: 4 per warp
 constexpr int D_ROWS = 64;                       // down rows per block: 8 per warp
@@ -543,8 +556,8 @@ __global__ void __launch_bounds__(256) gu_grouped_kernel(const unsigned long lon
                                                          const uint8_t* __restrict__ x_q8_0,
                                                          const float* __restrict__ x_scales,
                                                          float* __restrict__ gate_up, int cap_entries) {
-    __shared__ int xs_q[GMAX][H / 4];          // the entries' int8 activations as words (2560 B each)
-    __shared__ float xs_d[GMAX][H / 32];
+    __shared__ int xs_q[GMAX][H_MAX / 4];      // the entries' int8 activations as words (H bytes each, a prefix)
+    __shared__ float xs_d[GMAX][H_MAX / 32];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], ne = min(grp_start[g + 1] - e0, GMAX);
@@ -605,8 +618,8 @@ __global__ void __launch_bounds__(256) down_grouped_kernel(const unsigned long l
                                                            const uint8_t* __restrict__ h_q8_0,
                                                            const float* __restrict__ h_scales,
                                                            float* __restrict__ out) {
-    __shared__ int hs_q[GMAX][FF / 4];
-    __shared__ float hs_d[GMAX][FF / 32];
+    __shared__ int hs_q[GMAX][FF_MAX / 4];
+    __shared__ float hs_d[GMAX][FF_MAX / 32];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], ne = min(grp_start[g + 1] - e0, GMAX);
@@ -782,5 +795,21 @@ void moe_hit_grouped_s2_cpu_order(const uint8_t* blob_base, const int32_t* slot_
         blob_base, slot_index, dst_index, blob_bytes, hq, hs, hh, out, (int) n_hits);
     check("cpu_order/down", stream);
 }
+
+bool s2_set_geometry(int n_embd, int n_ff) {
+    if (n_embd <= 0 || n_ff <= 0 || n_embd > H_MAX || n_ff > FF_MAX || n_embd % 64 || n_ff % 64) return false;
+    const S2Geo g{n_embd, n_ff};
+    int cur = 0, n_dev = 0;   // __constant__ memory is per device
+    if (cudaGetDevice(&cur) != cudaSuccess || cudaGetDeviceCount(&n_dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    bool ok = true;
+    for (int d = 0; d < n_dev && ok; ++d)
+        ok = cudaSetDevice(d) == cudaSuccess && cudaMemcpyToSymbol(d_s2_geo, &g, sizeof g) == cudaSuccess;
+    cudaSetDevice(cur);
+    if (!ok) { cudaGetLastError(); return false; }
+    h_s2_geo = g;
+    return true;
+}
+
+uint64_t s2_blob_bytes(int n_embd, int n_ff) { return 3ull * ((uint64_t) n_embd * (uint64_t) n_ff * 18 / 64); }
 
 }  // namespace maya::kernels

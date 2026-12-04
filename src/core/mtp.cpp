@@ -8,6 +8,7 @@
 #include "maya/kernels/elementwise.hpp"
 #include "maya/kernels/fused_gr.hpp"
 #include "maya/kernels/gr.hpp"
+#include "maya/kernels/iq_kernels.hpp"
 #include "maya/kernels/kv_q4.hpp"
 #include "maya/kernels/kv_q8.hpp"
 #include "maya/kernels/native_moe.hpp"
@@ -29,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -178,6 +180,66 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     max_t_ = max_t;
     rt_dir_ = rt_dir;
     if (max_t < 1 || max_t > maya::kernels::kVerifyMaxT) { err = "mtp: max_t out of range"; return false; }
+    // the Q2_0 expert kernels at this model's geometry (Qwen3.8-Flash-Next 2560 / 640, Qwen4-35B-A3B 2048 / 512)
+    if (!maya::kernels::s2_set_geometry((int) g.n_embd, (int) g.n_ff)) {
+        err = "mtp: the drafter's Q2_0 experts cannot run at n_embd " + std::to_string(g.n_embd) + ", expert width " +
+              std::to_string(g.n_ff);
+        return false;
+    }
+    blob_ = (int64_t) maya::kernels::s2_blob_bytes((int) g.n_embd, (int) g.n_ff);
+    // experts.txt (tools/mtp_from_gguf.py --experts native, Qwen4-35B-A3B): the experts are the GGUF's own rows, run by
+    // native_expert_grouped - no 2-bit requantization; "hnorm stream" asks for the per-stream hidden norm (llama.cpp's
+    // qwen4exp graph).  Without the file: the Q2_0 blobs and the joint norm, as before.
+    native_experts_ = false;
+    hnorm_stream_ = false;
+    if (std::ifstream em(rt_dir + "/experts.txt"); em) {
+        std::string fmt, hnorm, line;
+        int gu_type = -1, d_type = -1;
+        int64_t f_ne = 0, f_embd = 0, f_ff = 0;
+        uint64_t f_blob = 0;
+        while (std::getline(em, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream is(line);
+            std::string k;
+            is >> k;
+            if (k == "format") is >> fmt;
+            else if (k == "gu_type") is >> gu_type;
+            else if (k == "d_type") is >> d_type;
+            else if (k == "n_expert") is >> f_ne;
+            else if (k == "n_embd") is >> f_embd;
+            else if (k == "n_ff") is >> f_ff;
+            else if (k == "blob_bytes") is >> f_blob;
+            else if (k == "hnorm") is >> hnorm;
+        }
+        if (fmt == "native") {
+            const auto has_kernel = [](int t) { return (t >= 10 && t <= 14) || (t >= 16 && t <= 23) || t == 29 || t == 42; };
+            if ((f_ne > 0 && f_ne != g.n_expert) || (f_embd > 0 && f_embd != g.n_embd) || (f_ff > 0 && f_ff != g.n_ff)) {
+                err = "mtp: experts.txt geometry does not match the model";
+                return false;
+            }
+            if (!has_kernel(gu_type) || !(has_kernel(d_type) || d_type == 6)) {
+                err = "mtp: no native expert kernel for gate/up type " + std::to_string(gu_type) + ", down type " +
+                      std::to_string(d_type) + " (build the drafter from a K-quant or i-quant file)";
+                return false;
+            }
+            native_layout_ = maya::kernels::native_expert_layout(gu_type, d_type, g.n_embd, g.n_ff);
+            if (f_blob > 0 && f_blob != native_layout_.bytes) {
+                err = "mtp: experts.txt blob_bytes " + std::to_string(f_blob) + " is not the layout's " +
+                      std::to_string(native_layout_.bytes);
+                return false;
+            }
+            native_experts_ = true;
+            blob_ = (int64_t) native_layout_.bytes;
+        } else if (!fmt.empty() && fmt != "s2") {
+            err = "mtp: unknown experts.txt format " + fmt;
+            return false;
+        }
+        hnorm_stream_ = hnorm == "stream";
+    }
+    if (const char* hv = std::getenv("MAYA_MTP_HNORM")) {   // A/B: joint | stream
+        if (std::strcmp(hv, "stream") == 0) hnorm_stream_ = true;
+        else if (std::strcmp(hv, "joint") == 0) hnorm_stream_ = false;
+    }
     // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole “drafter files” cost; reporting
     // them apart from the rest of the stage is what makes the next regression visible.
     const auto t_files = std::chrono::steady_clock::now();
@@ -208,9 +270,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         cudaMemcpy(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice);
         vram_ += blob.size();
     }
-    // ---- the 512 routed experts, one blob each
+    // ---- the routed experts (512 on Qwen3.8, 256 on Qwen4-35B-A3B), one blob each
     {
-        const uint64_t bytes = (uint64_t) g.n_expert * maya::kernels::cpu::BLOB;
+        const uint64_t bytes = (uint64_t) g.n_expert * (uint64_t) blob_;
         // Loader fix (0.1.15+loaderfix.2): each 64 MiB read below reached the disk as ~16k 4095-byte reads under
         // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
         FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
@@ -227,7 +289,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                          lerr.c_str());
         if (experts_ == nullptr && cudaMalloc((void**) &experts_, bytes) != cudaSuccess) {
             experts_ = nullptr;
-            err = "mtp: the 512 experts do not fit in VRAM";
+            err = "mtp: the " + std::to_string(g.n_expert) + " experts do not fit in VRAM";
             return false;
         }
         experts_bytes_ = bytes;
@@ -311,8 +373,14 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         grp_ptr_ = b.take<unsigned long long>(T * K); grp_start_ = b.take<int32_t>(T * K + 1);
         grp_counts_ = b.take<int32_t>(4);
-        hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
-        hit_scratch_ = b.take<uint8_t>(maya::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
+        if (native_experts_) {   // a q8_1 activation a token, native_expert_grouped's own scratch
+            hit_xq_ = b.take<uint8_t>(maya::kernels::native_q8_1_bytes((int) N, (int) T));
+            hit_xs_ = nullptr;
+            hit_scratch_ = b.take<uint8_t>(maya::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff));
+        } else {
+            hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
+            hit_scratch_ = b.take<uint8_t>(maya::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
+        }
         sh_scratch_ = (float*) b.take<uint8_t>(maya::kernels::shared_expert_scratch_bytes(g.n_ff));
         x_bf16_ = b.take<uint16_t>(N);
         out_ids_ = b.take<int32_t>(T + 4);
@@ -336,9 +404,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     if (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "mtp: stream"; return false; }
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     std::fprintf(stderr, "maya mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
-                 (double) vram_ / 1048576.0, (double) g.n_expert * maya::kernels::cpu::BLOB / 1048576.0,
+                 (double) vram_ / 1048576.0, (double) g.n_expert * (double) blob_ / 1048576.0,
                  (double) tensors_.back().off / 1048576.0, files_s,
-                 files_s > 0 ? ((double) g.n_expert * maya::kernels::cpu::BLOB + (double) tensors_.back().off) /
+                 files_s > 0 ? ((double) g.n_expert * (double) blob_ + (double) tensors_.back().off) /
                                    1048576.0 / files_s : 0.0);
     return true;
 }
@@ -409,7 +477,10 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
         native_mmvq(GGML_Q8_0, q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);
-        native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
+        if (hnorm_stream_)   // one RMS per stream, each scaled by its slice of the [n_embd, hc] weight
+            native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
+        else
+            native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
@@ -493,14 +564,24 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         // ---- MoE: router, the 512 resident experts, the shared expert, the combine, the write
         for (int t = 0; t < T; ++t) {
             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
-            if (native_router_enabled()) native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
+            if (native_router_enabled() && g.n_expert == 512 && K == 10)   // the fused top-10 is canonical-512x10 only
+                native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
             else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
-        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) maya::kernels::cpu::BLOB, grp_ptr_,
+        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, blob_, grp_ptr_,
                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-        quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
-        moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
-                       hit_xs_, hit_scratch_, parts_, cs);
+        if (native_experts_) {
+            native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
+            if (!native_expert_grouped(native_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
+                                       (int64_t) T * K, (int64_t) T * K, hit_xq_, hit_scratch_, parts_, cs)) {
+                err = "mtp: native_expert_grouped refused the drafter's experts";
+                return false;
+            }
+        } else {
+            quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
+            moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
+                           hit_xs_, hit_scratch_, parts_, cs);
+        }
         NativeSharedWeights nsw;
         nsw.gate_type = GGML_Q8_0; nsw.gate_data = q8("mlp.shared_expert.gate_proj.weight");
         nsw.up_type = GGML_Q8_0; nsw.up_data = q8("mlp.shared_expert.up_proj.weight");

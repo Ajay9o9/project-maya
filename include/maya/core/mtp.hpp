@@ -19,6 +19,7 @@
 //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
 #pragma once
 
+#include "maya/kernels/iq_kernels.hpp"
 #include "maya/core/expert_cache.hpp"
 #include "maya/core/layer.hpp"
 #include "maya/core/session.hpp"
@@ -132,6 +133,10 @@ private:
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
     uint64_t experts_bytes_ = 0;
+    int64_t blob_ = 0;             ///< one expert's blob: Q2_0 at the model's geometry (s2_blob_bytes), or native_layout_'s
+    bool native_experts_ = false;  ///< experts.txt "format native": the GGUF's own expert rows (native_expert_grouped)
+    maya::kernels::NativeExpertLayout native_layout_{};
+    bool hnorm_stream_ = false;    ///< pre_fc_norm_hidden one RMS per hyper-connection stream (experts.txt "hnorm stream")
     bool want_lend_ = false;
     LendableArena experts_arena_;   ///< `experts_` when lendable (not ok: one cudaMalloc)
     void* state_arena_ = nullptr;
