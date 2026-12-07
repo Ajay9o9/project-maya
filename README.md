@@ -49,6 +49,7 @@ This fork (based on upstream v1.1.93, MIT-licensed) adds native **Qwen4-35B-A3B*
 - Per-layer n-gram embedding tables (`--ple-gguf`, both `IQ4_NL` and `Q8_0` shards) with `--ple-io direct|mmap`
 - Multi-Token Prediction (`--mtp`, `--spec 3`) and RadixArk **DFlash2** block drafting (`--dflash`, `--spec 8`)
 - Automatic VRAM expert caching (`--expert-cache auto`) with CPU/RAM fallback for experts that do not fit in VRAM
+- BF16 `token_embd` and dense projection (`attn_k`/`attn_v`, etc.) support for mixed-precision GGUFs such as `GSQ-RCO-IQ3_S`
 
 ### Benchmarks (`6092f83e`, 2026-12-07)
 
@@ -71,6 +72,22 @@ Measured with `maya.py --bench` (3 greedy 256-token answers after warmup, plus 2
 | unsloth `UD-Q4_K_M` | DFlash2 (`--spec 8`) | **349.9** | 5,056 / 6,518 | 70% |
 | unsloth `UD-Q6_K` | MTP (`--spec 3`) | 268.9 | 4,846 / 6,438 | 64% |
 | unsloth `UD-Q6_K` | DFlash2 (`--spec 8`) | **313.8** | 4,818 / 6,414 | 70% |
+
+#### Long-context depth sweep (`GSQ-RCO-IQ3_S`, 512K context on RTX 3090 24 GB)
+
+Measured on the same RTX 3090 (280 W, `--max-context 524288 --kv int8`, `--ple-io direct`, DFlash2 `--spec 8`, all 10,240 experts resident in VRAM, 0 prefix reuse, `tg128` greedy decode at each filled prompt depth) alongside `llama.cpp` (`-ngl 999 -c 524288 -ctk q8_0 -ctv q8_0`, no drafting):
+
+| Filled Depth | Maya Prefill (tok/s) | `llama.cpp` Prefill | Maya `tg128` (tok/s) | `llama.cpp` `tg128` | Decode Gain | Maya Draft Accept |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | **2,260.6** | 2,136.0 | **108.1** | 95.88 | 1.13× | 70.3% |
+| 32,768 | **2,816.1** | 2,051.0 | **104.9** | 88.47 | 1.19× | 67.3% |
+| 65,536 | **2,607.5** | 1,988.7 | **94.0** | 61.64 | 1.52× | 58.2% |
+| 131,072 | **2,545.2** | 1,846.7 | **102.9** | 44.92 | 2.29× | 68.6% |
+| 262,144 | **1,698.6** | 1,518.4 | **85.8** | 28.93 | 2.97× | 75.0% |
+| 393,216 | **1,570.1** | 1,398.0 | **77.0** | 21.11 | 3.65× | 69.4% |
+| 523,264 | **1,376.1** | 1,303.8 | **76.7** | 16.36 | **4.69×** | 66.7% |
+
+*(At 16K context with `maya.py --bench`, `GSQ-RCO-IQ3_S` decodes at **208.9 tok/s** with DFlash2 and **179.1 tok/s** with MTP on the same RTX 3090.)*
 
 ## Quick start
 
