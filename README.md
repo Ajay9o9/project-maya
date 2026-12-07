@@ -43,6 +43,35 @@ them as you chat. It measures your GPUs, CPU, RAM and SSD and tunes itself to th
 - **Everything in the box:** a chat and a live monitor in the browser, pictures on the models that read them, thinking
   levels, a Models page that downloads, loads and deletes models, a Turbo button, a one-command setup.
 
+## Qwen4-35B-A3B (fork addition)
+
+This fork (based on upstream v1.1.93, MIT-licensed) adds native **Qwen4-35B-A3B** (`qwen4exp`) support on the existing `qwen4exp` engine path, including:
+- Per-layer n-gram embedding tables (`--ple-gguf`, both `IQ4_NL` and `Q8_0` shards) with `--ple-io direct|mmap`
+- Multi-Token Prediction (`--mtp`, `--spec 3`) and RadixArk **DFlash2** block drafting (`--dflash`, `--spec 8`)
+- Automatic VRAM expert caching (`--expert-cache auto`) with CPU/RAM fallback for experts that do not fit in VRAM
+
+### Benchmarks (`6092f83e`, 2026-12-07)
+
+Measured with `maya.py --bench` (3 greedy 256-token answers after warmup, plus 2K and 8K prompt prefill; 16K context, int8 KV).
+
+**RTX 3090 24 GB** (280 W, Ryzen 9 9900X, 60 GB RAM, `--ple-io direct`, mean of 2 rounds):
+
+| Quant | Drafting | Decode (tok/s) | Prompt 2K / 8K (tok/s) | Drafts accepted | Experts in VRAM |
+| --- | --- | ---: | ---: | ---: | ---: |
+| unsloth `UD-Q4_K_M` | MTP (`--spec 3`) | 191.9 | 2,317 / 2,949 | 64% | 9,832 / 10,240 |
+| unsloth `UD-Q4_K_M` | DFlash2 (`--spec 8`) | **204.5** | 2,307 / 3,012 | 69% | 9,854 / 10,240 |
+| unsloth `UD-Q6_K` | MTP (`--spec 3`) | 163.6 | 2,224 / 2,956 | 64% | 7,831 / 10,240 |
+| unsloth `UD-Q6_K` | DFlash2 (`--spec 8`) | **173.1** | 2,222 / 2,956 | 67% | 7,850 / 10,240 |
+
+**RTX PRO 6000 Blackwell Server 96 GB** (600 W, all 10,240 experts in VRAM, mean of rounds 2 & 3):
+
+| Quant | Drafting | Decode (tok/s) | Prompt 2K / 8K (tok/s) | Drafts accepted |
+| --- | --- | ---: | ---: | ---: |
+| unsloth `UD-Q4_K_M` | MTP (`--spec 3`) | 281.1 | 4,818 / 6,439 | 64% |
+| unsloth `UD-Q4_K_M` | DFlash2 (`--spec 8`) | **349.9** | 5,056 / 6,518 | 70% |
+| unsloth `UD-Q6_K` | MTP (`--spec 3`) | 268.9 | 4,846 / 6,438 | 64% |
+| unsloth `UD-Q6_K` | DFlash2 (`--spec 8`) | **313.8** | 4,818 / 6,414 | 70% |
+
 ## Quick start
 
 ```sh
