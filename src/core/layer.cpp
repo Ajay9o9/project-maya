@@ -49,7 +49,7 @@ uint64_t q8k_bytes(int64_t n) { return (uint64_t) (n / Q8K_ELEMS_PER_BLOCK) * Q8
 /// `s_gemv_q8k` takes the canonical-form attributes; a `WeightRef` carries them, and a tensor that is NOT
 /// quantized has none.  Returns false and names the tensor rather than building a form out of zeroes - which
 /// would decode every code as `0 + bias` and produce a perfectly finite wrong answer.
-bool sform_of(const WeightRef& r, maya::kernels::SForm& f, const std::string& name, std::string& err) {    if (!r.quantized()) {        err = name + " is not a quantized tensor, so it has no S-form";        return false;    }    f.code_bits = r.code_bits;    f.code_bias = r.code_bias;    f.group_elems = r.group_elems;    f.codebook = r.codebook_iq4nl ? maya::kernels::Codebook::Iq4Nl : maya::kernels::Codebook::Affine;    f.has_offset = r.has_offset;    f.act_kind = r.act_kind;
+bool sform_of(const WeightRef& r, maya::kernels::SForm& f, const std::string& name, std::string& err) {    if (r.kind == WeightKind::Bf16InF32 && r.data) return true;    if (!r.quantized()) {        err = name + " is not a quantized tensor, so it has no S-form";        return false;    }    f.code_bits = r.code_bits;    f.code_bias = r.code_bias;    f.group_elems = r.group_elems;    f.codebook = r.codebook_iq4nl ? maya::kernels::Codebook::Iq4Nl : maya::kernels::Codebook::Affine;    f.has_offset = r.has_offset;    f.act_kind = r.act_kind;
 // carried, not derived - see the note on `SForm::act_kind`
 return true;}
 /// The three canonical planes of a quantized tensor, located INSIDE the loaded region.
@@ -85,6 +85,7 @@ bool plane_ptrs(const WeightRef& r, const std::string& name, Planes& out, std::s
 // caller's choice and the two differ: an S2 tensor's activation contract is Q8_0 (`s2_gemv_q8`) while a
 // K-quant's is Q8_K (`s_gemv_q8k`).  This used to accept only 4 and 8, which refused `attn_q` - a Q2_0
 // tensor and the reason the QSA layer could not be composed at all.
+if (r.kind == WeightKind::Bf16InF32 && r.data) return true;
 if (r.code_bits != 2 && r.code_bits != 4 && r.code_bits != 8) {        err = name + ": code_bits " + std::to_string(r.code_bits) + " is not an S2/S4/S8 form";        return false;    }    const uint64_t end = r.codes_bytes + r.scales_bytes + r.offset_bytes;    if (r.codes_bytes == 0 || r.scales_bytes == 0 || end != r.bytes) {        char buf[320];        std::snprintf(buf, sizeof buf,                      "%s: the planes add up to %llu B but the tensor is %llu B (codes %llu, scales %llu, "                      "offsets %llu) - what the loader recorded is not the layout that was loaded",                      name.c_str(), (unsigned long long) end, (unsigned long long) r.bytes,                      (unsigned long long) r.codes_bytes, (unsigned long long) r.scales_bytes,                      (unsigned long long) r.offset_bytes);        err = buf;        return false;    }    if (r.has_offset != (r.offset_bytes != 0)) {        err = name + ": has_offset is " + std::to_string(r.has_offset ? 1 : 0) + " but the offset plane is " +              std::to_string(r.offset_bytes) + " B";        return false;    }    const uint8_t* base = (const uint8_t*) r.data;    out.codes = base;    out.scales = (const float*) (base + r.codes_bytes);    out.offset = r.offset_bytes ? (const float*) (base + r.codes_bytes + r.scales_bytes) : nullptr;    return true;}
 constexpr int TPR = 32;
 bool native_bf16_projections = false;
@@ -153,6 +154,14 @@ bool gemv_quantized(const WeightRef& w, const Planes& p, const maya::kernels::SF
             err = name + ": " + error.what();
             return false;
         }
+        return true;
+    }
+    if (w.kind == WeightKind::Bf16InF32 && w.data) {
+        if (!x_f32 || !stream || n_in != w.ne0 || n_out != w.ne1) {
+            err = name + ": BF16 projection requires matching FP32 input";
+            return false;
+        }
+        bf16_gemv_fp32_mmvf(x_f32, (const uint16_t*) w.data, y, (int) n_in, (int) n_out, stream);
         return true;
     }
     if ((w.code_bits == 2 || !w.wants_q8k()) ? !x80 : !xq8k) {
@@ -858,7 +867,9 @@ struct Req { const char* suf; };    const WeightRef* w_idxk = v.get("indexer.k_p
 // Reading one as f32 would walk 2x its length inside the arena without faulting.
 if (w_idxk->kind != WeightKind::Bf16InF32 || w_idxq->kind != WeightKind::Bf16InF32) {        err = v.name("indexer.*_proj.weight") + " must be engine form 1 (bf16); they are " +              std::to_string((int) w_idxk->kind) + " and " + std::to_string((int) w_idxq->kind);        return false;    }
 // ---- 1. the three activation formats, once each
-if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
+if ((!w_attnk->native_data && w_attnk->kind != WeightKind::Bf16InF32) ||
+    (!w_attnv->native_data && w_attnv->kind != WeightKind::Bf16InF32) ||
+    (!w_attnq->native_data && w_attnq->kind != WeightKind::Bf16InF32)) {
         quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
         quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
     }

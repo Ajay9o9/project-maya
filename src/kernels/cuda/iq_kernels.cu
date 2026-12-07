@@ -1143,6 +1143,14 @@ __device__ void dq_q6_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
 }
 
 template<typename dst_t>
+__device__ __forceinline__ void dq_bf16(const void* vx, int64_t ibs, dst_t* y, int tid) {
+    const uint16_t* x = (const uint16_t*) vx + ibs * QK_K;
+    for (int i = tid; i < QK_K; i += 32) {
+        y[i] = cvt<dst_t>(__uint_as_float((uint32_t) x[i] << 16));
+    }
+}
+
+template<typename dst_t>
 __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
     switch (ty) {
         case 6: dq_q5_0(vx, ibs, y, tid); break;
@@ -1160,6 +1168,7 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 12: dq_q4_k(vx, ibs, y, tid); break;
         case 13: dq_q5_k(vx, ibs, y, tid); break;
         case 14: dq_q6_k(vx, ibs, y, tid); break;
+        case 30: dq_bf16(vx, ibs, y, tid); break;
         default: break;
     }
 }
@@ -1197,7 +1206,7 @@ bool iq_supported(int t) noexcept { return is_iq(t); }
 
 // the types dq_dispatch decodes: the i-quant set, Q5_0 and the K-quants Q4_K / Q5_K / Q6_K (iq_supported() stays the
 // i-quant set its other callers - the GLM reference, SYCL - expect)
-bool iq_dequant_supported(int t) noexcept { return is_iq(t) || t == 6 || t == 12 || t == 13 || t == 14; }
+bool iq_dequant_supported(int t) noexcept { return is_iq(t) || t == 6 || t == 12 || t == 13 || t == 14 || t == 30; }
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
@@ -1218,6 +1227,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
         case 10: return (size_t) (n / 256) * sizeof(block_q2_K);   // glm-dsa B3.5: native_expert_layout's Q2_K rows
         case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
+        case 30: return (size_t) n * 2;
         case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
         default: return 0;
     }
