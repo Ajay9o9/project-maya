@@ -1,4 +1,5 @@
 """Tests for the opt-in single-card Hy4.1 configuration."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -45,6 +46,20 @@ class ConfigTest(unittest.TestCase):
         self.out.with_suffix(".hot.bin").touch()
         with self.assertRaises(ValueError):
             rtx3090.configure(self.source, self.out)
+
+    def test_windowed_cli(self):
+        src = self.out.with_name("source.json")
+        src.write_text(json.dumps(self.source))
+        cmd = [sys.executable, rtx3090.__file__, str(src), str(self.out), "--placement", "windowed", "--adaptive"]
+        conflict = subprocess.run(cmd + ["--seed", str(rtx3090.SEED)], capture_output=True)
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertFalse(self.out.exists())
+        subprocess.run(cmd, check=True)
+        env = json.loads(self.out.read_text())["env"]
+        self.assertEqual(Path(env["HY4_HOT_SEED"]), rtx3090.WINDOWED)
+        self.assertEqual(env["HY4_LEND_ADAPT"], "1")
+        self.assertEqual(hashlib.sha256(rtx3090.WINDOWED.read_bytes()).hexdigest(),
+                         "88c8511576be201941ec4c1d91bc2c0186c3d8a7d7fc98d26984cb83fdc693e9")
 
     def test_calibrated_cli(self):
         src = self.out.with_name("source.json")

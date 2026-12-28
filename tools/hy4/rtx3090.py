@@ -11,6 +11,7 @@ else:
 
 
 CALIBRATED = SEED.parent / "rtx3090" / "hy41-maya-m.bin"
+WINDOWED = CALIBRATED.with_name("hy41-maya-m-windowed.bin")
 
 
 def configure(source, output, *, ranked=True, seed=None, lend=False, adaptive=False,
@@ -99,8 +100,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--placement", choices=("ranked", "first", "calibrated"), default="ranked",
-                        help="Use the shipped ranking, file order, or the calibrated Hy4.1 Maya-M ranking")
+    parser.add_argument("--placement", choices=("ranked", "first", "calibrated", "windowed"),
+                        default="ranked",
+                        help="Shipped, file order, calibrated per token or calibrated per verification window")
     parser.add_argument("--seed", type=Path, help="Custom HY4HOT1 seed from hy41_seed.py for ranked placement")
     parser.add_argument("--lend", action="store_true", help="Reuse prompt-only GPU buffers during decode")
     parser.add_argument("--adaptive", action="store_true",
@@ -123,7 +125,7 @@ def main():
     args = parser.parse_args()
     if args.seed and args.placement != "ranked":
         parser.error("--seed is only valid with ranked placement")
-    seed = CALIBRATED if args.placement == "calibrated" else args.seed
+    seed = {"calibrated": CALIBRATED, "windowed": WINDOWED}.get(args.placement, args.seed)
     try:
         cfg = configure(json.loads(args.source.read_text(encoding="utf-8")), args.output,
                         ranked=args.placement != "first", seed=seed, lend=args.lend, adaptive=args.adaptive,
