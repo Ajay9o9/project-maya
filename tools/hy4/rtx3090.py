@@ -13,7 +13,8 @@ else:
 CALIBRATED = SEED.parent / "rtx3090" / "hy41-maya-m.bin"
 
 
-def configure(source, output, *, ranked=True, seed=None, lend=False):
+def configure(source, output, *, ranked=True, seed=None, lend=False, adaptive=False,
+              cpu_pipeline=False):
     cfg = copy.deepcopy(source)
     args = cfg["args"]
     if (cfg.get("installer", {}).get("hy4_quant") != "41-maya-m"
@@ -34,10 +35,20 @@ def configure(source, output, *, ranked=True, seed=None, lend=False):
             args.extend([key, value])
     env = cfg["env"] = dict(cfg.get("env") or {})
     env.update(HY4_HOT="0", HY4_STREAM_NT="1", HY4_ATTN_SUB="128", HY4_Q4X="0", MAYA_VRAM_LATE_MB="448")
-    if lend:
-        if not ranked or any(int(env.get(v, "0")) for v in ("HY4_KV_GROW", "HY4_PSTREAM")):
-            raise ValueError("Use --lend with a ranked seed and without KV growth or pinned streaming")
+    if lend or adaptive:
+        if not ranked or int(env.get("HY4_PSTREAM", "0")):
+            raise ValueError("Lending requires ranked placement without pinned streaming")
+        if not adaptive and int(env.get("HY4_KV_GROW", "0")):
+            raise ValueError("Use --adaptive to combine lending with KV growth")
         env.update(HY4_LEND="1", HY4_LEND_DFLY="1", HY4_LEND_ASYNC="0")
+    if adaptive:
+        if "HY4_DFLY_DUMP" in env:
+            raise ValueError("Adaptive placement requires the normal decode buffers without DFly dumps")
+        env.update(HY4_KV_GROW="1", HY4_LEND_SPLIT="1", HY4_LEND_PACK="1", HY4_LEND_ADAPT="1")
+    if cpu_pipeline:
+        if any(int(env.get(v, "0")) for v in ("HY4_LANE_SMALL_FAST", "HY4_LANE_WAVE")) or "HY4_PROF" in env:
+            raise ValueError("Use --cpu-pipeline without wave scheduling, small fast mode or profiling")
+        env["HY4_LANE_PIPE"] = "1"
     if not ranked and seed is not None:
         raise ValueError("A custom seed requires ranked placement")
     if ranked:
@@ -61,13 +72,18 @@ def main():
                         help="Use the shipped ranking, file order, or the calibrated Hy4.1 Maya-M ranking")
     parser.add_argument("--seed", type=Path, help="Custom HY4HOT1 seed from hy41_seed.py for ranked placement")
     parser.add_argument("--lend", action="store_true", help="Reuse prompt-only GPU buffers during decode")
+    parser.add_argument("--adaptive", action="store_true",
+                        help="Lend spare KV and prompt buffers and refresh temporary slots during decode")
+    parser.add_argument("--cpu-pipeline", action="store_true",
+                        help="Schedule CPU expert projections in one queue during decode on a single NUMA node")
     args = parser.parse_args()
     if args.seed and args.placement != "ranked":
         parser.error("--seed is only valid with ranked placement")
     seed = CALIBRATED if args.placement == "calibrated" else args.seed
     try:
         cfg = configure(json.loads(args.source.read_text(encoding="utf-8")), args.output,
-                        ranked=args.placement != "first", seed=seed, lend=args.lend)
+                        ranked=args.placement != "first", seed=seed, lend=args.lend, adaptive=args.adaptive,
+                        cpu_pipeline=args.cpu_pipeline)
         with args.output.open("x", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
             f.write("\n")
