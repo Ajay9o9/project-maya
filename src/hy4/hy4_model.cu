@@ -18,6 +18,7 @@
 #include "hy4_attn_flash_guard.hpp"
 #include "hy4_attn_fp8_guard.hpp"
 #include "hy4_stage_reuse.hpp"
+#include "hy4_stage_copy.hpp"
 #include "hy4_tp_pstream.hpp"
 #include "hy4_tp_hot.hpp"
 #include "hy4_load_threads.hpp"
@@ -7094,6 +7095,8 @@ struct Model::Impl {
                     CK(cudaMallocHost(&gm.hs_pmap, sizeof(int) * g.n_expert));
                 }
             }
+            if (G.size() == 1 && stream_nt_enabled())
+                info.push_back("INFO HY4_STREAM_NT: non-temporal writes for streamed prompt experts");
             if (const char* ls = std::getenv("HY4_LANE_SMALL_FAST"); ls && std::atoi(ls) != 0)
                 info.push_back("INFO HY4_LANE_SMALL_FAST: adaptive small-batch CPU lane dispatch enabled");
             if (tp_ffn0_fast > 0)
@@ -13576,11 +13579,12 @@ struct Model::Impl {
                 }
             } else {
                 const double tc = now_s();
+                const bool nt = G.size() == 1 && stream_nt_enabled();
                 auto copy = [&](int it) {
                     const int i = it / 3, role = it % 3, e = u[p0 + (size_t) i];
                     uint8_t* dst = bounce + (size_t) i * l.blob + l.tr[role];
                     const uint8_t* src = role == 0 ? cx.G((size_t) e) : role == 1 ? cx.U((size_t) e) : cx.D((size_t) e);
-                    std::memcpy(dst, src, role == 2 ? db : gb);
+                    stage_expert_matrix(dst, src, role == 2 ? db : gb, nt);
                 };
                 if (share) {   // (the lane's pool is one caller's: a member's own threads)
                     std::atomic<int> next{0};
@@ -13670,11 +13674,12 @@ struct Model::Impl {
             uint8_t* bounce = S.h_stage + (size_t) b * half * l.blob;
             const double tc = now_s();
             {
+                const bool nt = G.size() == 1 && stream_nt_enabled();
                 auto copy_one = [&](int it) {
                     const int i = it / 3, role = it % 3, e = u[p0 + (size_t) i];
                     uint8_t* dst = bounce + (size_t) i * l.blob + l.tr[role];
                     const uint8_t* src = role == 0 ? cx.G((size_t) e) : role == 1 ? cx.U((size_t) e) : cx.D((size_t) e);
-                    std::memcpy(dst, src, role == 2 ? db : gb);
+                    stage_expert_matrix(dst, src, role == 2 ? db : gb, nt);
                 };
                 if (use_lane) {
                     std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
