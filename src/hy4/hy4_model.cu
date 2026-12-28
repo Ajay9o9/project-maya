@@ -30,6 +30,7 @@
 #include "hy4_kernels.cuh"
 #include "hy4_engram_io.hpp"
 #include "hy4_eg_threads.hpp"
+#include "hy4_eg_join.hpp"
 #include "hy4_lane.hpp"
 #include "hy4_lend.hpp"
 #include "hy4_tp.hpp"
@@ -17016,18 +17017,6 @@ struct Model::Impl {
             df.h2d_pending = false;
         }
 
-        struct EgJoin {
-            Crew* c = nullptr;
-            double* tot_ms = nullptr;
-            double* last_s = nullptr;
-            bool active = false;
-            ~EgJoin() {
-                if (active && c != nullptr) {
-                    c->wait();
-                    *tot_ms += *last_s * 1e3;
-                }
-            }
-        } eg_join;
         if (eg_wait) {
             if (!eg_bg) eg_bg = std::make_unique<Crew>(1, 0.025);
             const unsigned w = (eg_win.load(std::memory_order_relaxed) + 1) & 0xffffffu;
@@ -17040,8 +17029,8 @@ struct Model::Impl {
                 }
                 eg_last_s = now_s() - t0;
             });
-            eg_join = {eg_bg.get(), &st.engram_ms, &eg_last_s, true};
         }
+        EngramJoin<Crew> eg_join(eg_wait ? eg_bg.get() : nullptr, st.engram_ms, eg_last_s);
 
         // Helper split: start the peer GPU worker before queuing Lead's layers; ensure clean abort on any early exit.
         bool hs_running = false;
@@ -17138,11 +17127,7 @@ struct Model::Impl {
                 }
             }
             if (all_ok) {
-                if (eg_join.active) {
-                    eg_bg->wait();
-                    eg_join.active = false;
-                    st.engram_ms += eg_last_s * 1e3;
-                }
+                eg_join.finish();
                 int64_t last_p = p0 + T - 1;
                 uint64_t bkey = (uint64_t) cur_;
                 if (batch_n > 0) {
