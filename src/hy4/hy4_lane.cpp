@@ -630,7 +630,25 @@ struct Grp {
     int e, a, c;                    // the expert, its first entry in Scratch::order, how many
     const uint8_t* q4 = nullptr;    // (the expert's 4-bit copy when it has one: the same bits, faster)
 };
+bool lane_pipe_enabled() {
+#if defined(MAYA_LING_SWIGLU)
+    return false;
+#else
+    static const bool enabled = [] {
+        const char* v = std::getenv("HY4_LANE_PIPE");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+#endif
+}
+
+struct alignas(64) GroupState {
+    std::atomic<int> pending;
+};
+
 struct Scratch {
+    std::unique_ptr<GroupState[]> state;   // single-node pipeline, allocated on first use
+
     std::vector<Grp> groups;          // the entries by expert, a group up to kMaxNt of them
     std::vector<float> h, y;          // the entries' h and down outputs
     std::vector<uint8_t> xq, hq;      // the tokens' quantized activations, the entries' quantized h
@@ -843,8 +861,15 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
         return v && std::atoi(v) != 0;
     }();
     const int ng = (int) groups.size(), workers = lane_wave_enabled() ? lane.active() : 0;
-    const int gu_rc = lane_wave_chunk(choose_row_chunk(ng, F, T, small_fast), F, ng, T, workers, workers > 0);
-    const int dn_rc = lane_wave_chunk(choose_row_chunk(ng, E, T, small_fast), E, ng, T, workers, workers > 0);
+    // One single-node queue for decode. Each task quantizes its own complete
+    // Q8_K block, so a group's down projection needs only that group's gates.
+    // Keep the separate dispatches for profiling and the other scheduling policies.
+    constexpr int block = 256, max_groups = 256;
+    const bool pipe = lane_pipe_enabled() && !lp.on && !small_fast && !lane_wave_enabled() && lane.nodes() == 1 &&
+                      lane.threads() > 0 && T <= 16 && ng <= max_groups && f.d_blk == block && F % block == 0 &&
+                      f.d_blk_bytes && f.h_bytes == (size_t) (F / block) * f.d_blk_bytes;
+    const int gu_rc = pipe ? block : lane_wave_chunk(choose_row_chunk(ng, F, T, small_fast), F, ng, T, workers, workers > 0);
+    const int dn_rc = pipe ? block : lane_wave_chunk(choose_row_chunk(ng, E, T, small_fast), E, ng, T, workers, workers > 0);
     const int gu_chunks = (F + gu_rc - 1) / gu_rc, dn_chunks = (E + dn_rc - 1) / dn_rc;
     const int nnodes = lane.nodes();
     int gu_node_items[8] = {}, dn_node_items[8] = {}, node_workers[8] = {};
@@ -873,7 +898,8 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
         n_dn, nnodes, lane.caller_node(), dn_node_items, node_workers, lane.threads(), dn_rc,
         small_fast && T == 1 && ng <= 4, true);
     const double tp1 = clk();
-    lane.parallel_for_cfg(n_gu, [&](int it) {
+    sc.hq.resize((size_t) n * f.h_bytes);
+    const auto gate_up = [&](int it) {
         const Grp& gr = groups[(size_t) (it / gu_chunks)];
         const int r0 = (it % gu_chunks) * gu_rc, r1 = std::min(F, r0 + gu_rc);
         const void* act[kMaxNt];
@@ -888,21 +914,15 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
         else
             iqc::iq_cpu_gate_up(f, ex.G((size_t) gr.e), ex.U((size_t) gr.e), act,
                                 gr.c, ff, r0, r1, ex.limit);
-    }, sc.gu_node.empty() ? nullptr : &sc.gu_node, gu_plan.node_mask, gu_plan.worker_cap, gu_plan.caller_helps);
-    // each entry's h quantized once (each down item quantized its entries' h before: 12 times over in a decode)
-    sc.hq.resize((size_t) n * f.h_bytes);
-    const auto qh = [&](int i) {
-        iqc::iq_cpu_quant(f.d_act, sc.h.data() + (size_t) i * F, F, sc.hq.data() + (size_t) i * f.h_bytes);
+        if (pipe) {
+            for (int k = 0; k < gr.c; ++k) {
+                const size_t id = (size_t) sc.order[(size_t) (gr.a + k)];
+                uint8_t* dst = sc.hq.data() + id * f.h_bytes + (size_t) (r0 / block) * f.d_blk_bytes;
+                iqc::iq_cpu_quant(f.d_act, ff[k] + r0, block, dst);
+            }
+        }
     };
-    if (n <= 2)
-        for (int i = 0; i < n; ++i) qh(i);
-    else if (small_fast && n <= 4)
-        lane.parallel_for_cfg(n, qh, nullptr, (uint8_t) (1u << lane.caller_node()),
-                              (uint8_t) std::max(1, n - 1), true);
-    else
-        lane.parallel_for(n, qh);
-    const double tp2 = clk();
-    lane.parallel_for_cfg(n_dn, [&](int it) {
+    const auto down = [&](int it) {
         const Grp& gr = groups[(size_t) (it / dn_chunks)];
         const int r0 = (it % dn_chunks) * dn_rc, r1 = std::min(E, r0 + dn_rc);
         const void* hq[kMaxNt];
@@ -916,7 +936,43 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
             iqc::iq_cpu_q4x_down(f, gr.q4 + 2 * ex.q4x_gu, hq, gr.c, y, r0, r1);
         else
             iqc::iq_cpu_down(f, ex.D((size_t) gr.e), hq, gr.c, y, r0, r1);
-    }, sc.dn_node.empty() ? nullptr : &sc.dn_node, dn_plan.node_mask, dn_plan.worker_cap, dn_plan.caller_helps);
+    };
+    double tp2 = 0.0;
+    if (pipe) {
+        // Lane::work hands out single-node indices in increasing order. Every
+        // gate is assigned before a worker can wait for a down block. The last
+        // decrement publishes all blocks of the group through the RMW chain.
+        if (!sc.state) sc.state = std::make_unique<GroupState[]>(max_groups);
+        GroupState* state = sc.state.get();
+        for (int i = 0; i < ng; ++i) state[i].pending.store(gu_chunks, std::memory_order_relaxed);
+        lane.parallel_for(n_gu + n_dn, [&](int i) {
+            if (i < n_gu) {
+                gate_up(i);
+                state[i / gu_chunks].pending.fetch_sub(1, std::memory_order_acq_rel);
+            } else {
+                const int j = i - n_gu;
+                while (state[j / dn_chunks].pending.load(std::memory_order_acquire) != 0) cpu_relax();
+                down(j);
+            }
+        });
+    } else {
+        lane.parallel_for_cfg(n_gu, gate_up, sc.gu_node.empty() ? nullptr : &sc.gu_node, gu_plan.node_mask,
+                              gu_plan.worker_cap, gu_plan.caller_helps);
+        // Quantize each entry once, shared by all down chunks.
+        const auto qh = [&](int i) {
+            iqc::iq_cpu_quant(f.d_act, sc.h.data() + (size_t) i * F, F, sc.hq.data() + (size_t) i * f.h_bytes);
+        };
+        if (n <= 2)
+            for (int i = 0; i < n; ++i) qh(i);
+        else if (small_fast && n <= 4)
+            lane.parallel_for_cfg(n, qh, nullptr, (uint8_t) (1u << lane.caller_node()),
+                                  (uint8_t) std::max(1, n - 1), true);
+        else
+            lane.parallel_for(n, qh);
+        tp2 = clk();
+        lane.parallel_for_cfg(n_dn, down, sc.dn_node.empty() ? nullptr : &sc.dn_node, dn_plan.node_mask,
+                              dn_plan.worker_cap, dn_plan.caller_helps);
+    }
     const double tp3 = clk();
     // each token's weighted sum, in its entries' order (parallel across tokens when several tokens are present)
     if (nq >= 4) {
@@ -1080,7 +1136,8 @@ std::string q4x_memo_key(const std::string& model, int lane_threads) {
     std::string k = cpu_brand() + buf + model + "|lane kernels " + lane_kernels_id();
     for (char& ch : k)
         if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
-    return lane_wave_enabled() ? k + "|wave=1" : k;
+    if (lane_wave_enabled()) return k + "|wave=1";
+    return lane_pipe_enabled() ? k + "|pipe=1" : k;
 }
 
 Q4xMemo q4x_memo_get(const std::string& path, const std::string& key) {

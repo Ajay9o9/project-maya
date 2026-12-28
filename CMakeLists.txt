@@ -972,6 +972,9 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(hy4_lane_concurrent_test PRIVATE maya_kernels_cpu Threads::Threads)
   target_compile_definitions(hy4_lane_concurrent_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
   add_test(NAME hy4_lane_concurrent_test COMMAND hy4_lane_concurrent_test)
+  add_test(NAME hy4_lane_pipeline_test COMMAND hy4_lane_concurrent_test --pipeline)
+  set_tests_properties(hy4_lane_pipeline_test PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77
+    ENVIRONMENT "HY4_LANE_PIPE=1;HY4_LANE_WAVE=0;HY4_LANE_SMALL_FAST=0;HY4_LANE_RESERVE=0;HY4_LANE_PIN_CALLER=0")
   # maya-hy4's HY4_TP_FFN0_FAST: mode parsing and shared-expert overlap mutual-exclusion invariants (src/hy4/hy4_tp_ffn0.hpp;
   # no GPU)
   add_executable(hy4_tp_ffn0_test tests/hy4_tp_ffn0_test.cpp)
