@@ -33,6 +33,7 @@
 #include "hy4_eg_join.hpp"
 #include "hy4_lane.hpp"
 #include "hy4_lend.hpp"
+#include "hy4_lend_policy.hpp"
 #include "hy4_tp.hpp"
 #include "hy4_dfly_graph.hpp"
 #include "hy4_tp_ffn0.hpp"
@@ -954,19 +955,15 @@ struct Model::Impl {
     // HY4_HOT (on by default; HY4_HOT=0 off): in a layer whose routed experts a GPU holds only some of, the ones in
     // VRAM follow what the answers route to.  Each expert's score is its picks by the answers' kept tokens (the token
     // path's; a prompt's routing predicts an answer's poorly), older picks fading over `horizon` tokens.  The experts
-    // move only between requests (idle()): an answer - its prompt and its decode - runs on one placement, and the
+    // normally move only between requests (idle()). HY4_LEND_ADAPT can also refresh borrowed slots mid-answer. The
     // lowest scored experts in VRAM then give their slots to higher scored CPU-lane ones (by more than ratio x +
     // margin picks: a copy costs more than a few lane runs; at most `max_swaps`, by default all such).  A drafted
     // token's routes count once it is kept (a token window's rows wait in `pend` until the next forward's start or
-    // the answer's end - Model::answered - says which were kept), so the placement does not depend on the drafts:
-    // drafting on or off, the same answers.  A start places each layer's highest scored experts in VRAM by the scores
-    // of `file` (else Options::profile's most routed, else the first ones).  The file is frozen: written only by a
-    // start that found none (it learns from its answers, written with the profile after each) or that is asked to
-    // learn (HY4_HOT_LEARN=1; maya --speed-calibration removes the file) - so every start of a PC begins as the one
-    // before and the same requests give the same tokens.  Which experts the GPU computes moves the sums' rounding, so
-    // the text differs from without it (measured: no further from the full model).  Off where it has nothing to move
-    // (no layer with experts both in VRAM and on the CPU lane); tensor parallel: asked for only (HY4_HOT=1: its start
-    // placement)
+    // the answer's end - Model::answered - says which were kept). A start places each layer's highest scored
+    // experts in VRAM by the scores of `file` (else the profile or file order).
+    // Scores are saved if the file was missing or learning was requested. CPU
+    // and GPU kernels can round differently, so placement can change the text.
+    // Tensor parallel requires an explicit HY4_HOT=1.
     struct Hot {
         bool on = false, quiet = false, log = false, loaded = false;
         bool asked = false;            // (HY4_HOT=1 set)
@@ -6014,7 +6011,10 @@ struct Model::Impl {
     // assign false - the bytes alone; true - gp's pointers set.  T = Tc with the staging slots is the load's carve (the
     // same buffers at the same addresses as before); HY4_LEND carves fewer rows (the decode carve: W rows, no staging
     // slots).  The positions (pos / lo / nk) keep Tc rows a part in every carve, so every Tc-strided upload of h_pos fits
-    size_t carve(Gpu& gp, size_t T, size_t stage_b, bool assign, bool only_bytes = false) {
+    // The compact W-row carve is used only after lend_init. Attention score GEMMs,
+    // sparse prompt gathers and the dense mask all require T > W. The DFly
+    // diagnostic dump also uses kbuf, so it keeps the ordinary carve.
+    size_t carve(Gpu& gp, size_t T, size_t stage_b, bool assign, bool only_bytes = false, bool compact = false) {
         const size_t E = (size_t) g.n_embd, hc = (size_t) g.hc, H = (size_t) gp.sH, maxk = (size_t) g.ix_top_k + g.ix_kpool;
         const size_t lat = (size_t) g.n_lat, ff = (size_t) (gp.sFF ? gp.sFF : g.n_ff), ffe_full = (size_t) g.n_ff_exp,
                      ffe = (size_t) (gp.sFFE ? std::min<int>(gp.sFFE, g.n_ff_exp) : g.n_ff_exp), Tp = (size_t) Tc;
@@ -6079,16 +6079,23 @@ struct Model::Impl {
                take(gp.sh16, 16 * Ts * ffe) && (A >= T || take(gp.wcache, wcache_n())) &&
                take(gp.sy, sy_floats) && take(gp.cpo, Ts * lat) && take(gp.bounds, 1025) &&
                take(gp.pf_tiles, 16 * Ts / 32 + 1024) && take(gp.pf_ntiles, 1) && take(gp.stok, 16 * Ts) &&
-               take(gp.srow, 16 * Ts) && take(gp.sS, att) && take(gp.sP, att) &&
-               take(gp.dmask, gp.helper_only ? 1024 : ((size_t) kSub * dense_max)) &&
-               take(gp.kbuf, gp.helper_only ? 1024 : (deq_rows() * g.kv_row())) &&
+               take(gp.srow, 16 * Ts) &&
+               (compact || (take(gp.sS, att) && take(gp.sP, att) &&
+                            take(gp.dmask, gp.helper_only ? 1024 : ((size_t) kSub * dense_max)) &&
+                            take(gp.kbuf, gp.helper_only ? 1024 : (deq_rows() * g.kv_row())))) &&
                (!lat16_on || take(gp.lat16, T * lat)) &&
                (stage_b == 0 || take(gp.stage, stage_b)));
         if (assign) {
             if (alias_eg_kvo) gp.eg_kvo = gp.q;
             gp.xh16_n = xh16_cnt;
             gp.max_gemm_T = (int) As;
-            gp.sS_n = att;
+            gp.sS_n = compact ? 0 : att;
+            if (compact) {
+                gp.sS = nullptr;
+                gp.sP = nullptr;
+                gp.dmask = nullptr;
+                gp.kbuf = nullptr;
+            }
             gp.lo = gp.pos + Tp;
             gp.nk = gp.pos + 2 * Tp;
             gp.cT = T;
@@ -7123,7 +7130,7 @@ struct Model::Impl {
                 info.push_back(buf + kept);
             } else if (hot.on) {
                 std::snprintf(buf, sizeof buf, "INFO HY4_HOT: the experts in VRAM follow the answers' routing (placed by "
-                              "%s), moved between requests only - an answer runs on one placement", hot.seeded ?
+                              "%s), permanent slots updated between requests only", hot.seeded ?
                               "Maya's shipped scores" : hot.loaded ? hot.file.c_str() : !prof_in.empty() ? "the profile" :
                               "their order, no scores yet");
                 info.push_back(buf + kept);
@@ -11852,7 +11859,7 @@ struct Model::Impl {
     // addresses).  Between answers (idle) the room past end + kGrowRoom positions takes the layer's most routed experts
     // of the CPU lane (HY4_HOT's scores); a window that would write a row inside the lent room first gives slots back
     // (their experts to the CPU lane again - no copies, the slot tables only), so the cache holds every position as
-    // before.  The experts in VRAM change between answers only, as HY4_HOT's: an answer runs on one placement.
+    // before. HY4_LEND_ADAPT can replace borrowed experts between decode windows.
     static constexpr int64_t kGrowRoom = 16384, kGrowStep = 8192;
     int64_t grow_cap = std::numeric_limits<int64_t>::max();   // (positions every growing layer's cache holds: none lent yet)
     int64_t grow_lent = 0, grow_back = 0, grow_moves = 0;
@@ -11944,7 +11951,8 @@ struct Model::Impl {
     bool grow_fit(int64_t p1, std::string& err) {
         if (p1 <= grow_cap) return true;
         // A forward only gives space back. Prompt-lending copiers may own h_stage until idle.
-        return grow_set(std::min<int64_t>(o.max_ctx, (p1 + kGrowStep - 1) / kGrowStep * kGrowStep + kGrowStep), err, false);
+        return grow_set(std::min<int64_t>(o.max_ctx, (p1 + kGrowStep - 1) / kGrowStep * kGrowStep + kGrowStep),
+                        err, !lend_on);
     }
     // HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts
     // as 256 tokens of history, else none.  On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)
@@ -12306,7 +12314,8 @@ struct Model::Impl {
     // Between prompts a GPU's prompt arena (scratch()'s one allocation) is idle but for the token window's few buffers.
     // With HY4_LEND=1 those are carved packed at the arena's start (the decode carve, D_W bytes: carve() for W rows,
     // no staging slots) and the rest holds more of the GPU's layers' routed experts, a blob a record - record r at
-    // top - (r + 1) rec_b (hy4_lend.hpp), the hottest at the highest addresses.  A lent expert takes slot n_res + k of
+    // top - (r + 1) rec_b by default. HY4_LEND_PACK gives each record a fixed layer and matching stride.
+    // The hottest records go at the highest addresses. A lent expert takes slot n_res + k of
     // its layer (k: its entry in the layer's lend table), so the token path's kernels (group_experts / plan_experts,
     // through the table), the CPU lane and HY4_HOT see it as one in VRAM.  A forward of more than W tokens
     // (lend_enter) first takes EVERY lent expert out of the slot maps - no slot >= n_res may reach moe_sort
@@ -12319,8 +12328,8 @@ struct Model::Impl {
     // HY4_LEND_ASYNC=0 in line, before the forward returns; else HY4_LEND_THREADS copiers a GPU (2) beside the
     // decode.  Their records join the maps between requests only (lend_idle, from Model::idle - where HY4_HOT moves
     // its experts, just before it, the copiers held while it does): the rest of the refill finished in line there and
-    // every record published - the device's lend table, then its slot map - so an answer runs on one placement and
-    // the same requests give the same tokens.  Unset or 0: nothing made (no thread, stream, event or line).
+    // every record published - the device's lend table, then its slot map - so async lending uses one placement and
+    // repeatable slot assignment. Unset or 0 leaves lending disabled on CUDA.
     struct LendItem {
         int r = -1, il = -1, e = -1;   // (record r: layer il's expert e)
     };
@@ -12344,10 +12353,15 @@ struct Model::Impl {
         cudaStream_t cs = nullptr;                // (the refill's copies)
         double t0 = 0;
         bool reported = true;
-        size_t off(int r) const { return lend_rec_off(top, rec_b, r); }
+        std::vector<LendRecord> layout;   // optional, one fixed owner for each variable-size record
+        size_t off(int r) const {
+            return layout.empty() ? lend_rec_off(top, rec_b, r) : layout[(size_t) r].offset;
+        }
+        size_t bytes(int r) const { return (r == 0 ? top : off(r - 1)) - off(r); }
     };
     std::vector<std::unique_ptr<LendGpu>> LG;   // (a GPU's: null where it lends nothing)
     bool lend_on = false, lend_async = true, lend_log = false;
+    bool lend_pack = false;
     int lend_threads = 2, lend_nostage = 512;
     std::vector<uint8_t> lend_busy;             // [n_layer][n_expert]: on its way into a record
     std::mutex lend_mu;
@@ -12386,7 +12400,7 @@ struct Model::Impl {
     // them - the decode carve, and a short prompt's: ffn_core streams nothing then).  HY4_PSTREAM's buffers are
     // the staging slots: where this carve put them (null without them - lend_carve_stage keeps them for its chunks)
     void lend_carve(Gpu& gp, size_t T, bool stage) {
-        carve(gp, T, stage ? gp.stage_b : 0, true);
+        carve(gp, T, stage ? gp.stage_b : 0, true, false, lend_pack && !stage && T == W);
         if (!stage && gp.stage_b) gp.stage = nullptr;
         if (ps.on && gp.stage_b && &gp == &G[0]) {
             const int ps_cap = ps.nb == 2 ? kPs : (kStage + kPs) / ps.nb;
@@ -12401,9 +12415,113 @@ struct Model::Impl {
         const CpuExperts& cx = l.cex;
         const size_t len = role == 2 ? cx.d_stride : cx.g_stride;
         const uint8_t* src = role == 0 ? cx.G((size_t) q.e) : role == 1 ? cx.U((size_t) q.e) : cx.D((size_t) q.e);
-        std::memcpy(b + l.tr[role], src, len);
+        stage_expert_matrix(b + l.tr[role], src, len, lend_pack && stream_nt_enabled());
         const size_t end = l.tr[role] + len, lim = role == 2 ? l.blob : l.tr[role + 1];
         if (end < lim) std::memset(b + end, 0, lim - end);
+    }
+    // Optional single-client placement updates. Never evict a permanent expert.
+    // The CPU copy of a borrowed expert is still part of the normal CPU lane.
+    bool adapt_on = false, adapt_incomplete = false;
+    int64_t adapt_round = -1, adapt_mark = 0;
+    std::vector<float> adapt_prior;
+    LendPlan adapt_plan;
+
+    void adapt_init() {
+        const char* asked = std::getenv("HY4_LEND_ADAPT");
+        if (!asked || std::atoi(asked) == 0) return;
+        if (!lend_on || !lend_pack || !hot.on || !hot.loaded || hot.learn || hot.max_swaps != 0 || ps.on ||
+            n_seq_ != 1 || fx.mode != 0 || !lane || !sh[0].h_stage || LG.size() != 1 || !LG[0] ||
+            hot.score.size() != (size_t) g.n_layer * g.n_expert) {
+            info.push_back("INFO HY4_LEND_ADAPT: off (requires packed synchronous lending, a fixed hot seed, "
+                           "one client and no prompt streaming)");
+            return;
+        }
+        adapt_prior = hot.score;
+        for (int il = 0; il < g.n_layer; ++il)
+            lend_prior(adapt_prior.data() + (size_t) il * g.n_expert, (size_t) g.n_expert, g.n_used);
+        adapt_on = true;
+        info.push_back("INFO HY4_LEND_ADAPT: refresh borrowed expert slots every 32 accepted rows during decode");
+    }
+
+    bool adapt_borrowed(std::string& err) {
+        if (!lend_on || LG[0]->susp.load()) return true;
+        if (adapt_round != hot.rounds) {
+            adapt_round = hot.rounds;
+            adapt_mark = 0;
+        }
+        if (hot.win_tokens - adapt_mark < 32) return true;
+        adapt_mark = hot.win_tokens;
+        const double start = now_s();
+        const size_t ne = (size_t) g.n_expert;
+        auto& moves = adapt_plan.moves;
+        moves.clear();
+        for (const Layer& l : L) {
+            if (l.dense || l.mtp || l.il < 0 || l.il >= g.n_layer || (!l.grow_k && !l.n_lend)) continue;
+            const size_t offset = (size_t) l.il * ne;
+            adapt_plan.append(l.il, l.slot_of, l.grow_k, l.n_res, hot.win.data() + offset, adapt_prior.data() + offset);
+        }
+        adapt_plan.limit(512);
+        if (moves.empty()) return true;
+
+        // Check every destination before touching the first slot. A prompt can
+        // reclaim a suffix of the arena, leaving holes in a layer's lend table.
+        std::vector<uint8_t*> dst;
+        std::vector<bool> dirty((size_t) g.n_layer, false);
+        dst.reserve(moves.size());
+        for (const auto& mv : moves) {
+            const Layer& l = L[(size_t) mv.layer];
+            const int k = mv.slot - l.n_res;
+            if (mv.slot >= 0 && mv.slot < l.grow_k) {
+                dst.push_back(l.experts + (size_t) mv.slot * l.blob);
+            } else if (k >= 0 && (size_t) k < l.lend_e.size() && l.lend_e[k] == mv.old_expert &&
+                       (size_t) k < l.lend_h.size() && l.lend_h[k]) {
+                dst.push_back((uint8_t*) (uintptr_t) l.lend_h[k]);
+            } else {
+                err = "HY4_LEND_ADAPT: invalid borrowed slot";
+                return false;
+            }
+            dirty[(size_t) mv.layer] = true;
+        }
+
+        // No copiers, prompt, MTP or other client can own h_stage here. Fill one
+        // half on the CPU while the GPU reads the other. With a transfer error
+        // leave the engine closed to further forwards until the model is reloaded.
+        Gpu& gp = G[0];
+        CK(cudaSetDevice(gp.dev));
+        CK(cudaStreamSynchronize(gp.s));
+        adapt_incomplete = true;
+        constexpr int half = kStage / 2;
+        for (size_t a = 0; a < moves.size(); a += half) {
+            const int count = (int) std::min<size_t>(half, moves.size() - a);
+            uint8_t* ring = sh[0].h_stage + (a % kStage) * stage_blob;
+            lane->parallel_for(3 * count, [&](int i) {
+                const auto& mv = moves[a + i / 3];
+                lend_role({-1, mv.layer, mv.new_expert}, ring + (size_t) (i / 3) * stage_blob, i % 3);
+            });
+            CK(cudaStreamSynchronize(gp.s));
+            for (int i = 0; i < count; ++i) {
+                const auto& mv = moves[a + i];
+                CK(cudaMemcpyAsync(dst[a + i], ring + (size_t) i * stage_blob, L[(size_t) mv.layer].blob,
+                                   cudaMemcpyHostToDevice, gp.s));
+            }
+        }
+        for (const auto& mv : moves) {
+            Layer& l = L[(size_t) mv.layer];
+            l.slot_of[(size_t) mv.old_expert] = -1;
+            l.slot_of[(size_t) mv.new_expert] = mv.slot;
+            if (mv.slot >= l.n_res) l.lend_e[(size_t) (mv.slot - l.n_res)] = mv.new_expert;
+        }
+        for (size_t il = 0; il < dirty.size(); ++il) {
+            if (!dirty[il]) continue;
+            Layer& l = L[il];
+            CK(cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * ne, cudaMemcpyHostToDevice, gp.s));
+        }
+        CK(cudaStreamSynchronize(gp.s));
+        adapt_incomplete = false;
+        if (lend_log)
+            std::fprintf(stderr, "maya-hy4: HY4_LEND_ADAPT: %zu replacements at %lld rows in %.2f ms\n",
+                         moves.size(), (long long) adapt_mark, (now_s() - start) * 1e3);
+        return true;
     }
     // after the load's warm-up: whether this start lends (the INFO line's reason where not), the lending GPUs, their
     // tables, copy streams and blobs, the first fill (in line) - then the copiers
@@ -12440,6 +12558,9 @@ struct Model::Impl {
         }
         lend_log = env_i("HY4_LEND_LOG", 0) != 0;
         lend_async = env_i("HY4_LEND_ASYNC", 1) != 0;
+        lend_pack = env_i("HY4_LEND_PACK", 0) != 0 && !lend_async && G.size() == 1 && tp <= 1 &&
+                    !G[0].helper_only && !gt.mtp && Tc > W && !dfly_dump;
+        if (lend_pack) info.push_back("INFO HY4_LEND_PACK: compact decode scratch and per-layer expert slots");
         lend_threads = std::max(1, env_i("HY4_LEND_THREADS", 2));
 #if defined(MAYA_USE_SYCL)
         lend_nostage = std::max(0, env_i("HY4_LEND_NOSTAGE", 128));
@@ -12461,10 +12582,20 @@ struct Model::Impl {
                     blob = std::max(blob, l.blob);
                 }
             if (lg->lay.empty() || blob == 0 || blob > stage_blob) continue;
-            gp.D_W = carve(gp, (size_t) W, 0, false);
+            gp.D_W = carve(gp, (size_t) W, 0, false, false, lend_pack);
             lg->rec_b = (blob + 255) & ~(size_t) 255;
             lg->top = gp.arena_b & ~(size_t) 255;
-            lg->n_rec = lend_n_records(gp.D_W, lg->top, lg->rec_b);
+            if (lend_pack) {
+                std::vector<LendOwner> owners;
+                for (int il : lg->lay) {
+                    const Layer& l = L[(size_t) il];
+                    owners.push_back({il, g.n_expert - l.n_res, l.blob});
+                }
+                lg->layout = lend_layout(gp.D_W, lg->top, owners);
+                lg->n_rec = (int) lg->layout.size();
+            } else {
+                lg->n_rec = lend_n_records(gp.D_W, lg->top, lg->rec_b);
+            }
             if (lg->n_rec <= 0) continue;
             lg->rec_il.assign((size_t) lg->n_rec, -1);
             lg->rec_k.assign((size_t) lg->n_rec, -1);
@@ -12527,16 +12658,22 @@ struct Model::Impl {
             const LendGpu& lg = *LG[(size_t) gi];
             const Gpu& gp = G[(size_t) gi];
             int n = 0;
-            for (int s2 : lg.rec_st) n += s2 == 2;
+            size_t live_bytes = 0;
+            for (int r = 0; r < lg.n_rec; ++r)
+                if (lg.rec_st[(size_t) r] == 2) {
+                    live_bytes += lg.bytes(r);
+                    ++n;
+                }
             char buf[300];
             std::snprintf(buf, sizeof buf, "INFO lend: CUDA%d lends %.2f GB (%d experts)", gp.dev,
-                          (double) n * (double) lg.rec_b / 1e9, n);
+                          (double) live_bytes / 1e9, n);
             info.push_back(buf);
             if (lend_log) {
                 std::snprintf(buf, sizeof buf, "INFO lend: CUDA%d: decode carve %.0f MB of the %.0f MB arena (prompt "
-                              "carve %.0f MB), %d records of %.2f MB, filled in %.2f s; refill %s", gp.dev,
+                              "carve %.0f MB), %d records %s %.2f MB, filled in %.2f s; refill %s", gp.dev,
                               (double) gp.D_W / 1048576.0, (double) gp.arena_b / 1048576.0,
-                              (double) gp.full_b / 1048576.0, lg.n_rec, (double) lg.rec_b / 1048576.0, now_s() - t0,
+                              (double) gp.full_b / 1048576.0, lg.n_rec, lend_pack ? "averaging" : "of",
+                              (double) (lg.top - lg.off(lg.n_rec - 1)) / lg.n_rec / 1048576.0, now_s() - t0,
                               lend_async ? "by copier threads (HY4_LEND_ASYNC)" : "in line");
                 info.push_back(buf);
             }
@@ -12549,6 +12686,7 @@ struct Model::Impl {
         }
         CK(cudaSetDevice(G[(size_t) head_gpu].dev));
         lend_live = true;
+        adapt_init();
         if (lend_async) {
             lend_threads_on = true;
             for (int gi : gis)
@@ -12744,6 +12882,23 @@ struct Model::Impl {
             if (x.key != y.key) return x.key > y.key;
             return x.rank < y.rank;
         });
+        if (!lg.layout.empty()) {
+            // The best remaining candidate for a layer gets its highest free
+            // record. A prompt is less likely to reclaim that record.
+            std::vector<std::vector<int>> free_by_layer((size_t) g.n_layer);
+            for (auto i = fr.rbegin(); i != fr.rend(); ++i)
+                free_by_layer[(size_t) lg.layout[(size_t) *i].layer].push_back(*i);
+            fr.clear();
+            size_t next = 0;
+            for (const Cand candidate : c) {
+                auto& records = free_by_layer[(size_t) candidate.il];
+                if (records.empty()) continue;
+                fr.push_back(records.back());
+                records.pop_back();
+                c[next++] = candidate;
+            }
+            c.resize(next);
+        }
         const size_t n = std::min({fr.size(), c.size(), (size_t) lg.n_rec - lg.q.size()});
         for (size_t i = 0; i < n; ++i) {
             const int r = fr[i];
@@ -12807,8 +12962,10 @@ struct Model::Impl {
         if (lend_log && !lg.reported && qn > 0 && lg.pub_lo == qn) {
             lg.reported = true;
             const double s = now_s() - lg.t0;
+            size_t transferred = 0;
+            for (size_t i = 0; i < qn; ++i) transferred += L[(size_t) lg.q[i].il].blob;
             std::fprintf(stderr, "maya-hy4: HY4_LEND: CUDA%d refill published: %zu experts, %.2f s after it was planned "
-                         "(%.2f GB/s)\n", gp.dev, qn, s, (double) qn * (double) lg.rec_b / 1e9 / std::max(1e-6, s));
+                         "(%.2f GB/s)\n", gp.dev, qn, s, (double) transferred / 1e9 / std::max(1e-6, s));
         }
         return true;
     }
@@ -20987,6 +21144,10 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
 
 bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err,
                     const SampleSpec* samp) {
+    if (m->adapt_incomplete) {
+        err = "HY4_LEND_ADAPT: incomplete expert transfer, please reload the model";
+        return false;
+    }
     if (n <= 0) {
         err = "an empty forward";
         return false;
@@ -21022,10 +21183,11 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     } clear_samp{m->cur_samp};
     // (HY4_HOT: the last token window's rows before pos0 were kept - their routes count - the others are read again
     //  or were drafts not kept; this one's rows wait until the next forward or Model::answered says which are kept.
-    //  No experts move here: an answer runs on one placement)
+    //  Only HY4_LEND_ADAPT can change borrowed slots here, before the new window runs.)
     m->hot.rec = false;
     if (m->hot.on && !m->hot.quiet) {
         m->hot_settle(pos0);
+        if (n <= W && m->adapt_on && !m->adapt_borrowed(err)) return false;
         if (n <= W) {
             m->hot.rec = true;
             m->hot.pend_pos = pos0;
@@ -21181,7 +21343,7 @@ void Model::answered(int64_t end) {
 void Model::idle() {
     // (PR2) N>1: hot_rebalance/grow_set are process-wide and keyed to the bound slot's cursor; a
     // rebalance mid-conversation would move experts under other live slots. Skip it for N>1.
-    if (m->n_seq_ > 1) return;
+    if (m->n_seq_ > 1 || m->adapt_incomplete) return;
     std::string err;
     // (HY4_LEND: the refill finished and published first - its records join the maps here only, as HY4_HOT's moves -
     //  and its copiers held while HY4_HOT moves experts: never an expert in two slots, nor two uploads of a slot map

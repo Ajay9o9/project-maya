@@ -9,11 +9,13 @@
 //  - lend_rec_off / lend_n_records / lend_kept: the records hottest at the top, their count, and which survive a prompt
 //    carve of [0, need) - exactly the ones wholly at or above need (a seeded random sweep against the definition)
 #include "../src/hy4/hy4_lend.hpp"
+#include "../src/hy4/hy4_lend_policy.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <type_traits>
@@ -480,6 +482,92 @@ int test_records() {
     return 0;
 }
 
+int test_adaptive_layout() {
+    using namespace hy4;
+    const std::vector<LendOwner> owners = {{3, 3, 512}, {5, 3, 129}};
+    CHECK(lend_layout(512, 512, owners).empty());
+    CHECK(lend_layout(256, 0, owners).empty());
+    CHECK(lend_layout(0, 255, owners).empty());
+    CHECK(lend_layout(0, 1024, {{1, 2, 0}, {2, 0, 1}, {3, 2, SIZE_MAX}}).empty());
+    const auto a = lend_layout(256, 1537, owners);
+    CHECK(a.size() == 3 && a[0].layer == 3 && a[0].offset == 1024);
+    CHECK(a[1].layer == 5 && a[1].offset == 768 && a[2].layer == 3 && a[2].offset == 256);
+    const auto b = lend_layout(257, 1536, owners);
+    CHECK(b.size() == 3 && b[2].layer == 5 && b[2].offset == 512);
+    std::mt19937 rng(3090);
+    for (int i = 0; i < 1000; ++i) {
+        const size_t floor = rng() % 32768, top = floor + rng() % 131072;
+        std::vector<LendOwner> layers;
+        for (int il = 0; il < 10; ++il)
+            layers.push_back({il, (int) (rng() % 12), 1 + rng() % 13000});
+        auto layout = lend_layout(floor, top, layers);
+        size_t prev = top;
+        int taken[10] = {};
+        for (auto r : layout) {
+            CHECK(r.layer >= 0 && r.layer < 10);
+            CHECK(++taken[r.layer] <= layers[r.layer].capacity);
+            CHECK(r.offset % 256 == 0 && r.offset >= floor && r.offset + layers[r.layer].bytes <= prev);
+            prev = r.offset;
+        }
+        for (auto l : layers) {
+            if (taken[l.layer] < l.capacity)
+                CHECK(prev < l.bytes || ((prev - l.bytes) & ~size_t(255)) < floor);
+        }
+    }
+    return 0;
+}
+
+int test_lend_refresh() {
+    using namespace hy4;
+    float s[4] = {2, 6, -1, std::numeric_limits<float>::infinity()};
+    lend_prior(s, 4, 2);
+    CHECK(s[0] == 16 && s[1] == 48 && s[2] == 0 && s[3] == 0);
+    float z[4] = {};
+    lend_prior(z, 4, 2);
+    for (float p : z) CHECK(p == 0);
+    const std::vector<int> slots = {1, 3, -1, 0, 5, -1, -1, -1};
+    const uint32_t counts[] = {0, 3, 9, 1, 0, 8, 5, 5};
+    const float prior[8] = {};
+    LendPlan plan;
+    plan.append(8, slots, 1, 3, counts, prior);
+    CHECK(plan.moves.size() == 2);   // gain of two keeps the old expert in slot 3
+    CHECK(plan.moves[0].old_expert == 4 && plan.moves[0].slot == 5 && plan.moves[0].new_expert == 2);
+    CHECK(plan.moves[1].old_expert == 3 && plan.moves[1].slot == 0 && plan.moves[1].new_expert == 5);
+    plan.append(9, slots, 0, 3, counts, prior);
+    plan.limit(2);
+    CHECK(plan.moves[0].layer == 8 && plan.moves[1].layer == 9 && plan.moves[1].gain == 9);
+    plan.limit(0);
+    CHECK(plan.moves.empty());
+    std::mt19937 rng(8642);
+    for (int i = 0; i < 500; ++i) {
+        const int resident = rng() % 34, grow = rng() % (resident + 1), lend = rng() % 25;
+        std::vector<int> slot(64, -1);
+        uint32_t win[64];
+        float seed[64];
+        for (int e = 0; e < 64; ++e) {
+            if (e < resident + lend) slot[e] = e;
+            win[e] = rng() % 80;
+            seed[e] = 0.1f * (rng() % 100);
+        }
+        std::shuffle(slot.begin(), slot.end(), rng);
+        auto changed = slot;
+        plan.moves.clear();
+        plan.append(7, slot, grow, resident, win, seed);
+        for (auto m : plan.moves) {
+            CHECK(m.layer == 7 && m.gain > 2);
+            CHECK(changed[m.old_expert] == m.slot && changed[m.new_expert] == -1);
+            CHECK(m.slot >= 0 && (m.slot < grow || m.slot >= resident));
+            std::swap(changed[m.old_expert], changed[m.new_expert]);
+        }
+        for (int e = 0; e < 64; ++e)
+            if (slot[e] >= grow && slot[e] < resident) CHECK(changed[e] == slot[e]);
+        std::sort(slot.begin(), slot.end());
+        std::sort(changed.begin(), changed.end());
+        CHECK(changed == slot);
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -491,6 +579,8 @@ int main() {
     std::puts("  lend_carve_stage: ok");
     if (test_records()) return 1;
     std::puts("  lend_rec_off / lend_n_records / lend_kept: ok");
+    if (test_adaptive_layout() || test_lend_refresh()) return 1;
+    std::puts("  packed layout and adaptive replacement: ok");
     std::puts("hy4_lend_test: ok");
     return 0;
 }
