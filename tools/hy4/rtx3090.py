@@ -15,7 +15,7 @@ CALIBRATED = SEED.parent / "rtx3090" / "hy41-maya-m.bin"
 
 def configure(source, output, *, ranked=True, seed=None, lend=False, adaptive=False,
               cpu_pipeline=False, warm_cache=False, overlap_engram=False, direct_load=False,
-              engram_threads=None, host_stage_slots=None):
+              engram_threads=None, host_stage_slots=None, scale_index=False):
     cfg = copy.deepcopy(source)
     args = cfg["args"]
     if (cfg.get("installer", {}).get("hy4_quant") != "41-maya-m"
@@ -70,6 +70,10 @@ def configure(source, output, *, ranked=True, seed=None, lend=False, adaptive=Fa
         if "--pin-experts" in args or int(env.get("HY4_PIN_EXPERTS", "0")):
             raise ValueError("Direct loading requires unpinned experts")
         env["HY4_LOAD_DIRECT"] = "1"
+    if scale_index:
+        if "--pin-engram" in args or any(int(env.get(k, "0")) for k in ("HY4_EG_POPULATE", "HY4_PIN_ENGRAM")):
+            raise ValueError("The scale index requires direct reads without a pinned or preloaded Engram table")
+        env.update(HY4_ENGRAM_ODIRECT="1", HY4_ENGRAM_SCALE_INDEX="1")
     if overlap_engram:
         if ("--pin-engram" in args or "HY4_PROF" in env or int(env.get("HY4_EG_ASYNC", "1")) == 0 or
                 any(int(env.get(k, "0")) for k in ("HY4_EG_POPULATE", "HY4_PIN_ENGRAM", "HY4_PSTREAM",
@@ -110,6 +114,8 @@ def main():
                         help="On Linux, overlap direct Engram reads with GPU processing during prefill")
     parser.add_argument("--direct-load", action="store_true",
                         help="On Linux, keep permanent GPU weights out of the file cache during startup")
+    parser.add_argument("--scale-index", action="store_true",
+                        help="Index frequent BF16 Engram scales on Linux (up to 640 MiB extra RAM)")
     parser.add_argument("--engram-threads", type=int,
                         help="Request 1–64 Engram workers, capped by the available logical CPUs")
     parser.add_argument("--host-stage-slots", type=int, choices=(32, 64, 128),
@@ -123,7 +129,8 @@ def main():
                         ranked=args.placement != "first", seed=seed, lend=args.lend, adaptive=args.adaptive,
                         cpu_pipeline=args.cpu_pipeline, warm_cache=args.warm_cache,
                         overlap_engram=args.overlap_engram, direct_load=args.direct_load,
-                        engram_threads=args.engram_threads, host_stage_slots=args.host_stage_slots)
+                        engram_threads=args.engram_threads, host_stage_slots=args.host_stage_slots,
+                        scale_index=args.scale_index)
         with args.output.open("x", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
             f.write("\n")

@@ -6860,7 +6860,18 @@ struct Model::Impl {
                 ecfg.request_direct = want_direct;
                 ecfg.request_direct_scales = want_direct;
                 ecfg.lru_budget_bytes = lru_mb << 20;
+                ecfg.index_scales = EngramIo::parse_bool_env(std::getenv("HY4_ENGRAM_SCALE_INDEX"), false);
                 (void) eg_io.init(ecfg);
+                if (ecfg.index_scales) {
+                    if (eg_io.scale_index_bytes() != 0) {
+                        char note[160];
+                        std::snprintf(note, sizeof note, "INFO HY4_ENGRAM_SCALE_INDEX: %.1f MiB, %zu rows use normal reads",
+                                      (double) eg_io.scale_index_bytes() / 1048576.0, eg_io.scale_index_escapes());
+                        info.push_back(note);
+                    } else {
+                        info.push_back("INFO HY4_ENGRAM_SCALE_INDEX: unavailable, using normal scale reads");
+                    }
+                }
 
                 const char* mode_s = eg_populate
                                          ? "the table's pages mapped in the background (HY4_EG_POPULATE)"

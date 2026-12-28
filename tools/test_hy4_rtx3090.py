@@ -146,10 +146,11 @@ class ConfigTest(unittest.TestCase):
         src.write_text(json.dumps(self.source))
         subprocess.run([sys.executable, rtx3090.__file__, src, self.out, "--placement", "calibrated",
                         "--adaptive", "--cpu-pipeline", "--warm-cache", "--direct-load", "--overlap-engram",
-                        "--engram-threads", "16", "--host-stage-slots", "32"], check=True)
+                        "--engram-threads", "16", "--host-stage-slots", "32", "--scale-index"], check=True)
         config = json.loads(self.out.read_text())
         env = config["env"]
         self.assertEqual(env["HY4_EG_THREADS"], "16")
+        self.assertEqual(env["HY4_ENGRAM_SCALE_INDEX"], "1")
         self.assertEqual(env["HY4_LANE_STAGE_SLOTS"], "32")
         self.assertEqual(env["HY4_LANE_WARM_SYNC"], "3")
         self.assertEqual(config["args"][config["args"].index("--vram-experts") + 1], "0.1640625")
@@ -173,6 +174,22 @@ class ConfigTest(unittest.TestCase):
             cfg = dict(self.source, env={key: "1"})
             with self.assertRaises(ValueError):
                 rtx3090.configure(cfg, self.out, host_stage_slots=32)
+
+    def test_scale_index(self):
+        base = rtx3090.configure(self.source, self.out)
+        self.assertNotIn("HY4_ENGRAM_SCALE_INDEX", base["env"])
+        cfg = rtx3090.configure(self.source, self.out, scale_index=True)
+        self.assertEqual(cfg["env"]["HY4_ENGRAM_SCALE_INDEX"], "1")
+        self.assertEqual(cfg["env"]["HY4_ENGRAM_ODIRECT"], "1")
+        self.assertNotIn("HY4_ENGRAM_SCALE_INDEX", self.source.get("env", {}))
+        for flag in ("HY4_PIN_ENGRAM", "HY4_EG_POPULATE"):
+            bad = dict(self.source, env={flag: "1"})
+            with self.assertRaisesRegex(ValueError, "scale index"):
+                rtx3090.configure(bad, self.out, scale_index=True)
+        bad = dict(self.source, args=self.source["args"] + ["--pin-engram"])
+        with self.assertRaisesRegex(ValueError, "scale index"):
+            rtx3090.configure(bad, self.out, scale_index=True)
+
 
     def test_existing_reader_and_host_settings(self):
         self.source["env"].update(HY4_EG_THREADS="12", HY4_LANE_STAGE_SLOTS="32")

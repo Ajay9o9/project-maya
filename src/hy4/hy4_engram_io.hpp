@@ -6,6 +6,8 @@
 // Every path (LRU hit, O_DIRECT read, or mmap fallback) returns the exact same table bytes and BF16 row scale.
 #pragma once
 
+#include "hy4_engram_index.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -49,6 +51,7 @@ public:
         bool request_direct = false;
         bool request_direct_scales = true;
         uint64_t lru_budget_bytes = 0;
+        bool index_scales = false;
     };
 
     struct Stats {
@@ -89,7 +92,7 @@ public:
     bool init(const Config& cfg) {
         close();
         if (cfg.mmap_table == nullptr || cfg.row_bytes == 0 || cfg.total_rows == 0) return false;
-        if (cfg.table_bytes < cfg.total_rows * static_cast<uint64_t>(cfg.row_bytes)) return false;
+        if (cfg.total_rows > cfg.table_bytes / cfg.row_bytes) return false;
 
         mmap_table_ = cfg.mmap_table;
         table_bytes_ = cfg.table_bytes;
@@ -99,7 +102,7 @@ public:
 
         mmap_scale_ = cfg.mmap_scale;
         scale_bytes_ = cfg.scale_bytes;
-        has_scales_ = (mmap_scale_ != nullptr && scale_bytes_ >= total_rows_ * 2ULL);
+        has_scales_ = (mmap_scale_ != nullptr && total_rows_ <= scale_bytes_ / 2);
         entry_bytes_ = row_bytes_ + (has_scales_ ? 2u : 0u);
 
         for (size_t i = 0; i < kStripes; ++i) {
@@ -135,12 +138,24 @@ public:
         }
 
         init_direct(cfg);
+#if defined(__linux__)
+        if (cfg.index_scales && scale_direct_active()) {
+            // A large read can fail even on a device that supports the small
+            // aligned reads. Leave their fallback flags alone if the build fails.
+            std::atomic<bool> enabled{true}, silent{true};
+            scale_index_.build(total_rows_, [&](size_t row, size_t count, uint16_t* dst) {
+                return pread_direct_bytes(scale_direct_fd_, row * 2ULL, count * 2, (uint8_t*) dst, enabled, silent,
+                                          "Engram scale index");
+            });
+        }
+#endif
         initialized_ = true;
         return true;
     }
 
     void close() {
         close_direct();
+        scale_index_.clear();
         sets_.clear();
         sets_.shrink_to_fit();
         payload_.clear();
@@ -159,6 +174,8 @@ public:
         initialized_ = false;
     }
 
+    size_t scale_index_bytes() const { return scale_index_.bytes(); }
+    size_t scale_index_escapes() const { return scale_index_.escapes(); }
     bool initialized() const { return initialized_; }
     bool lru_enabled() const { return n_sets_ > 0; }
     bool direct_active() const { return direct_active_.load(std::memory_order_acquire); }
@@ -243,18 +260,18 @@ public:
         }
 
         if (has_scales_) {
-            bool scale_direct_ok = false;
+            bool found = scale_index_.lookup(row, sb);
 #if defined(__linux__)
-            if (scale_direct_active_.load(std::memory_order_acquire)) {
+            if (!found && scale_direct_active_.load(std::memory_order_acquire)) {
                 uint8_t sbuf[2];
                 if (pread_direct_bytes(scale_direct_fd_, row * 2ULL, 2u, sbuf, scale_direct_active_,
                                        scale_fallback_logged_, "Engram scales")) {
                     std::memcpy(&sb, sbuf, 2);
-                    scale_direct_ok = true;
+                    found = true;
                 }
             }
 #endif
-            if (!scale_direct_ok) {
+            if (!found) {
                 std::memcpy(&sb, mmap_scale_ + row * 2ULL, 2);
             }
             if (scale_out != nullptr) *scale_out = sb;
@@ -477,6 +494,7 @@ private:
     size_t row_bytes_ = 0;
     uint64_t table_base_off_ = 0;
 
+    EngramScaleIndex scale_index_;
     const uint8_t* mmap_scale_ = nullptr;
     size_t scale_bytes_ = 0;
     bool has_scales_ = false;
