@@ -15065,6 +15065,8 @@ struct Model::Impl {
     std::unique_ptr<Crew> hyb_copy_crew;
     std::atomic<unsigned> eg_ready{0}, eg_win{0};
     bool eg_wait = false;
+    const bool eg_prefill = EngramIo::parse_bool_env(std::getenv("HY4_EG_PREFILL"), false);
+    bool eg_prompt = false, eg_prefill_reported = false;
 
     // (r0: the rows' start in the window - a staggered half)
     static constexpr int kMaxEgMod = 16;
@@ -15107,11 +15109,14 @@ struct Model::Impl {
         const Engram& eg = pk.eg;
         const int cols = eg.cols(), hd = eg.head_dim, E = g.n_embd;
         cudaStream_t s = gp.s;
-        if (eg_wait && !t_tp_cap) {   // (a token window's rows of this module: from the lookup thread - window_tp)
+        if (eg_wait && !t_tp_cap) {   // this module's rows are published by the lookup thread
             const unsigned w = eg_win.load(std::memory_order_acquire);
             for (long spin = 0;; ++spin) {
                 const unsigned v = eg_ready.load(std::memory_order_acquire);
                 if ((v >> 8) == w && (int) (v & 0xffu) > l.eg) break;
+                // A prompt can wait on thousands of SSD reads. Keep the short
+                // polling loop for decode and yield the core for long waits.
+                if (eg_prompt) std::this_thread::sleep_for(std::chrono::microseconds(75));
 #if defined(__x86_64__)
                 __builtin_ia32_pause();
 #endif
@@ -16742,8 +16747,19 @@ struct Model::Impl {
         if (!imgs.empty() && batch_n == 0) image_rows(p0, T, h_x);   // (a picture's image tokens: its rows)
         const double te = now_s();
         const int n_look = pk.eg.modules * T;
-        eg_wait = (tp > 1 || (!hs_on && !pp_live.load(std::memory_order_relaxed))) && T <= W && eg_async &&
-                  pk.eg.modules > 0 && pk.eg.modules < 256 && !staggered(T) && !dump && !inject && eg_dump == nullptr;
+        // In a single-client window the embedding workers are now idle.
+        // Reuse them for direct Engram reads in layer order. Only window_run
+        // owns the join, so leave other prompt paths on their usual schedule.
+        const bool prompt_overlap = eg_prefill && T > W && tp <= 1 && G.size() == 1 && n_seq_ == 1 &&
+                                    !batch_n && !pos && !ps.on && !fx.mode && !o.trial && !prof &&
+                                    !eg_serial_on() && eg_io.direct_active() && g.n_dense_lead > 0;
+        // staggered(T) describes how TP *would* split the chunk. It can
+        // return true even on one card, where window_run uses the full chunk.
+        const bool decode_overlap = T <= W && !staggered(T);
+        eg_wait = (tp > 1 || (!hs_on && !pp_live.load(std::memory_order_relaxed))) &&
+                  (decode_overlap || prompt_overlap) && eg_async && pk.eg.modules > 0 && pk.eg.modules < 256 &&
+                  !dump && !inject && eg_dump == nullptr;
+        eg_prompt = eg_wait && prompt_overlap;
         // (a prompt chunk's rows on the lookup threads; a token window's few in line - waking the threads costs more -
         //  or, with tensor parallel, beside the members' launches: window_tp)
         if (!eg_wait && pk.eg.modules > 0) {
@@ -17309,14 +17325,31 @@ struct Model::Impl {
         }
 
         if (eg_wait) {
+            if (eg_prompt) {
+                if (!eg_crew) eg_crew = std::make_unique<Crew>(eg_crew_threads());
+                if (!eg_prefill_reported) {
+                    std::fprintf(stderr, "maya-hy4: HY4_EG_PREFILL: overlapping prompt lookups on %d threads (%d rows)\n",
+                                 eg_crew->size(), T);
+                    eg_prefill_reported = true;
+                }
+            }
             if (!eg_bg) eg_bg = std::make_unique<Crew>(1, 0.025);
             const unsigned w = (eg_win.load(std::memory_order_relaxed) + 1) & 0xffffffu;
             eg_win.store(w, std::memory_order_release);
             eg_bg->start([this, T, p0, w](int) {
                 const double t0 = now_s();
-                for (int e = 0; e < pk.eg.modules; ++e) {
-                    engram_gather(e, T, p0);
+                const auto ready = [this, w](int e) {
                     eg_ready.store((w << 8) | (unsigned) (e + 1), std::memory_order_release);
+                };
+                if (eg_prompt) {
+                    read_engram_modules(*eg_crew, pk.eg.modules, T, [this, p0](int e, int t) {
+                        engram_scan_token(e, t, p0, nullptr, true, false);
+                    }, ready);
+                } else {
+                    for (int e = 0; e < pk.eg.modules; ++e) {
+                        engram_gather(e, T, p0);
+                        ready(e);
+                    }
                 }
                 eg_last_s = now_s() - t0;
             });

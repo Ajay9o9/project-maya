@@ -2,6 +2,20 @@
 
 namespace hy4 {
 
+// Each module owns a disjoint range of host rows. Publish it once all its
+// threads have finished. The GPU can use those rows while we read the next.
+template<class Pool, class Read, class Publish>
+inline void read_engram_modules(Pool& pool, int modules, int rows, Read read, Publish publish) {
+    const int n = pool.size();
+    for (int e = 0; e < modules; ++e) {
+        pool.start([&, e](int worker) {
+            for (int t = worker; t < rows; t += n) read(e, t);
+        });
+        pool.wait();
+        publish(e);
+    }
+}
+
 // One owner for the lookup started by this window. A temporary guard would join
 // at the end of the assignment, serializing the lookup with every GPU layer.
 template<class Worker>

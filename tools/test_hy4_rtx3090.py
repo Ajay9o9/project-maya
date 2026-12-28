@@ -115,6 +115,20 @@ class ConfigTest(unittest.TestCase):
         self.assertNotIn("HY4_LEND", warm["env"])
         self.assertNotIn("HY4_LANE_STAGE_SLOTS", self.source["env"])
 
+    def test_overlap_engram(self):
+        cfg = rtx3090.configure(self.source, self.out, overlap_engram=True)
+        self.assertEqual(cfg["env"]["HY4_ENGRAM_ODIRECT"], "1")
+        self.assertEqual(cfg["env"]["HY4_EG_PREFILL"], "1")
+        self.assertNotIn("HY4_LANE_WARM_SYNC", cfg["env"])
+        self.assertNotIn("HY4_EG_PREFILL", rtx3090.configure(self.source, self.out, warm_cache=True)["env"])
+        for key in ("HY4_EG_POPULATE", "HY4_PIN_ENGRAM", "HY4_PSTREAM", "HY4_EG_SERIAL", "HY4_PROF", "HY4_EG_ASYNC"):
+            env = dict(self.source["env"], **{key: "0" if key == "HY4_EG_ASYNC" else "1"})
+            with self.assertRaises(ValueError):
+                rtx3090.configure(dict(self.source, env=env), self.out, overlap_engram=True)
+        with self.assertRaises(ValueError):
+            rtx3090.configure(dict(self.source, args=self.source["args"] + ["--pin-engram"]), self.out,
+                              overlap_engram=True)
+
     def test_no_overwrite(self):
         original = json.dumps(self.source)
         self.out.write_text(original)
