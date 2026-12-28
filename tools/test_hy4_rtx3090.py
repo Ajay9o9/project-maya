@@ -141,6 +141,45 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             rtx3090.configure(dict(self.source, env={"HY4_PIN_EXPERTS": "1"}), self.out, direct_load=True)
 
+    def test_reader_and_host_overrides(self):
+        src = self.out.with_name("source.json")
+        src.write_text(json.dumps(self.source))
+        subprocess.run([sys.executable, rtx3090.__file__, src, self.out, "--placement", "calibrated",
+                        "--adaptive", "--cpu-pipeline", "--warm-cache", "--direct-load", "--overlap-engram",
+                        "--engram-threads", "16", "--host-stage-slots", "32"], check=True)
+        config = json.loads(self.out.read_text())
+        env = config["env"]
+        self.assertEqual(env["HY4_EG_THREADS"], "16")
+        self.assertEqual(env["HY4_LANE_STAGE_SLOTS"], "32")
+        self.assertEqual(env["HY4_LANE_WARM_SYNC"], "3")
+        self.assertEqual(config["args"][config["args"].index("--vram-experts") + 1], "0.1640625")
+        self.assertEqual(json.loads(src.read_text()), self.source)
+
+    def test_reader_and_host_limits(self):
+        for n in (1, 64):
+            cfg = rtx3090.configure(self.source, self.out, engram_threads=n)
+            self.assertEqual(cfg["env"]["HY4_EG_THREADS"], str(n))
+            self.assertNotIn("HY4_LANE_STAGE_SLOTS", cfg["env"])
+        for n in (32, 64, 128):
+            cfg = rtx3090.configure(self.source, self.out, host_stage_slots=n)
+            self.assertEqual(cfg["env"]["HY4_LANE_STAGE_SLOTS"], str(n))
+            self.assertNotIn("HY4_EG_THREADS", cfg["env"])
+        for key, invalid in [("engram_threads", [0, 65, -1, True, 1.5]),
+                             ("host_stage_slots", [0, 16, 33, 64.0, 129])]:
+            for n in invalid:
+                with self.subTest(key=key, value=n), self.assertRaises(ValueError):
+                    rtx3090.configure(self.source, self.out, **{key: n})
+        for key in ("HY4_FETCH", "HY4_PSTREAM"):
+            cfg = dict(self.source, env={key: "1"})
+            with self.assertRaises(ValueError):
+                rtx3090.configure(cfg, self.out, host_stage_slots=32)
+
+    def test_existing_reader_and_host_settings(self):
+        self.source["env"].update(HY4_EG_THREADS="12", HY4_LANE_STAGE_SLOTS="32")
+        cfg = rtx3090.configure(self.source, self.out)
+        self.assertEqual(cfg["env"]["HY4_EG_THREADS"], "12")
+        self.assertEqual(cfg["env"]["HY4_LANE_STAGE_SLOTS"], "32")
+
     def test_no_overwrite(self):
         original = json.dumps(self.source)
         self.out.write_text(original)

@@ -14,7 +14,8 @@ CALIBRATED = SEED.parent / "rtx3090" / "hy41-maya-m.bin"
 
 
 def configure(source, output, *, ranked=True, seed=None, lend=False, adaptive=False,
-              cpu_pipeline=False, warm_cache=False, overlap_engram=False, direct_load=False):
+              cpu_pipeline=False, warm_cache=False, overlap_engram=False, direct_load=False,
+              engram_threads=None, host_stage_slots=None):
     cfg = copy.deepcopy(source)
     args = cfg["args"]
     if (cfg.get("installer", {}).get("hy4_quant") != "41-maya-m"
@@ -55,6 +56,16 @@ def configure(source, output, *, ranked=True, seed=None, lend=False, adaptive=Fa
                                                   "HY4_PIN_EXPERTS", "HY4_PIN_ENGRAM"))):
             raise ValueError("Synchronous warm-up requires unpinned ranked experts and no background warm-up")
         env.update(HY4_LANE_WARM_SYNC="3", HY4_LANE_STAGE_SLOTS="64", HY4_ENGRAM_ODIRECT="1")
+    if host_stage_slots is not None:
+        if type(host_stage_slots) is not int or host_stage_slots not in (32, 64, 128):
+            raise ValueError("Host staging requires 32, 64 or 128 slots")
+        if "HY4_FETCH" in env or int(env.get("HY4_PSTREAM", "0")):
+            raise ValueError("Host staging overrides require the ordinary CPU lane")
+        env["HY4_LANE_STAGE_SLOTS"] = str(host_stage_slots)
+    if engram_threads is not None:
+        if type(engram_threads) is not int or not 1 <= engram_threads <= 64:
+            raise ValueError("Engram threads must be an integer from 1 to 64")
+        env["HY4_EG_THREADS"] = str(engram_threads)
     if direct_load:
         if "--pin-experts" in args or int(env.get("HY4_PIN_EXPERTS", "0")):
             raise ValueError("Direct loading requires unpinned experts")
@@ -99,6 +110,10 @@ def main():
                         help="On Linux, overlap direct Engram reads with GPU processing during prefill")
     parser.add_argument("--direct-load", action="store_true",
                         help="On Linux, keep permanent GPU weights out of the file cache during startup")
+    parser.add_argument("--engram-threads", type=int,
+                        help="Request 1–64 Engram workers, capped by the available logical CPUs")
+    parser.add_argument("--host-stage-slots", type=int, choices=(32, 64, 128),
+                        help="Set pinned CPU staging slots without resizing the GPU arena")
     args = parser.parse_args()
     if args.seed and args.placement != "ranked":
         parser.error("--seed is only valid with ranked placement")
@@ -107,7 +122,8 @@ def main():
         cfg = configure(json.loads(args.source.read_text(encoding="utf-8")), args.output,
                         ranked=args.placement != "first", seed=seed, lend=args.lend, adaptive=args.adaptive,
                         cpu_pipeline=args.cpu_pipeline, warm_cache=args.warm_cache,
-                        overlap_engram=args.overlap_engram, direct_load=args.direct_load)
+                        overlap_engram=args.overlap_engram, direct_load=args.direct_load,
+                        engram_threads=args.engram_threads, host_stage_slots=args.host_stage_slots)
         with args.output.open("x", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
             f.write("\n")
