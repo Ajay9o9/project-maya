@@ -39,7 +39,8 @@ struct LendGate {
     bool helper_split = false;     // HY4_SPLIT_HELPER (Lead+Helper / HY4_HS_HOST)
     int parallel = 1;              // --parallel N (>1: multiple conversations)
     bool gpu_fetch = false;        // HY4_FETCH's GPU fetch owns the slots
-    bool kv_grow = false;          // HY4_KV_GROW is on (it renumbers slots: refused)
+    bool kv_grow = false;          // HY4_KV_GROW can renumber slots
+    bool split_layers = false;     // HY4_LEND_SPLIT restricts prompt lending to layers without grow buffers
     int chunk = 0;                 // Tc, the prompt chunk in tokens
     int window = 0;                // W, the token window in rows
     bool experts_outside = false;  // some routed expert of a layer-running GPU is not in VRAM (CPU lane / staging)
@@ -55,8 +56,9 @@ inline const char* lend_off_reason(const LendGate& g) {
     if (g.helper_split) return "helper split";
     if (g.parallel > 1) return "--parallel N";
     if (g.gpu_fetch) return "the GPU fetch";
-    if (g.kv_grow) return "HY4_KV_GROW (it renumbers the expert slots)";
+    if (g.kv_grow && !g.split_layers) return "HY4_KV_GROW (it renumbers the expert slots)";
     if (g.chunk <= g.window) return "no prompt chunks (--chunk at the token window)";
+    if (!g.experts_outside && g.kv_grow) return "no eligible layers outside HY4_KV_GROW";
     if (!g.experts_outside) return "every expert in VRAM";
     return nullptr;
 }

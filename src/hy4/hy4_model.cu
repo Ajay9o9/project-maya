@@ -11868,7 +11868,7 @@ struct Model::Impl {
     }
     // every growing layer's cache to hold `cap` positions at least (and no more than it must: the rest lent) - slots
     // given back first where the cap rises, the most routed lane experts copied in where it falls
-    bool grow_set(int64_t cap, std::string& err) {
+    bool grow_set(int64_t cap, std::string& err, bool fill = true) {
         cap = std::min<int64_t>(std::max<int64_t>(cap, 0), o.max_ctx);
         if (fx.mode != 0) return true;   // (the GPU fetch owns the slots)
         const size_t kvb = (size_t) o.max_ctx * kv_rb();
@@ -11889,7 +11889,7 @@ struct Model::Impl {
                 l.grow_k = want;
                 grow_back += d;
                 CK(cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * g.n_expert, cudaMemcpyHostToDevice, gp.s));
-            } else if (want > l.grow_k && sh[0].h_stage != nullptr) {   // (the lane's most routed ones into new lowest slots)
+            } else if (fill && want > l.grow_k && sh[0].h_stage != nullptr) {   // (the lane's most routed ones into new lowest slots)
                 const float* sc = hot.score.size() >= (size_t) (l.il + 1) * g.n_expert
                                       ? hot.score.data() + (size_t) l.il * g.n_expert : nullptr;
                 std::vector<int> cand;
@@ -11943,7 +11943,8 @@ struct Model::Impl {
     // a window writes rows p0 .. p1 - 1: the lent room given back first where they reach it
     bool grow_fit(int64_t p1, std::string& err) {
         if (p1 <= grow_cap) return true;
-        return grow_set(std::min<int64_t>(o.max_ctx, (p1 + kGrowStep - 1) / kGrowStep * kGrowStep + kGrowStep), err);
+        // A forward only gives space back. Prompt-lending copiers may own h_stage until idle.
+        return grow_set(std::min<int64_t>(o.max_ctx, (p1 + kGrowStep - 1) / kGrowStep * kGrowStep + kGrowStep), err, false);
     }
     // HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts
     // as 256 tokens of history, else none.  On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)
@@ -12377,8 +12378,9 @@ struct Model::Impl {
     }
     // a layer that may lend: a trunk MoE layer of the layer split whose GPU holds some of its routed experts
     bool lend_layer(const Layer& l) const {
-        return !l.dense && !l.mtp && !l.ext && l.tpm < 0 && l.il >= 0 && l.il < g.n_layer && l.partial() &&
-               l.experts != nullptr && l.slot_d != nullptr;
+        // A lent slot is relative to n_res. A grow buffer can change that base even mid-forward.
+        return l.grow_buf == nullptr && !l.dense && !l.mtp && !l.ext && l.tpm < 0 && l.il >= 0 &&
+               l.il < g.n_layer && l.partial() && l.experts != nullptr && l.slot_d != nullptr;
     }
     // the carve a lending GPU's buffers take: T rows, with the staging slots or without (null where scratch() carved
     // them - the decode carve, and a short prompt's: ffn_core streams nothing then).  HY4_PSTREAM's buffers are
@@ -12426,6 +12428,7 @@ struct Model::Impl {
         gt.parallel = n_seq_;
         gt.gpu_fetch = fx.mode != 0 || fetch_pending();
         gt.kv_grow = grow_wanted() || grow_any();
+        gt.split_layers = env_i("HY4_LEND_SPLIT", 0) != 0 && grow_any();
         gt.chunk = Tc;
         gt.window = W;
         bool outside = false;
@@ -21187,10 +21190,10 @@ void Model::idle() {
     if (!m->lend_idle(lerr)) std::fprintf(stderr, "maya-hy4: HY4_LEND: %s\n", lerr.c_str());
     if (m->hot.on && !m->hot.quiet && !m->hot_rebalance(m->hot.max_swaps, err))
         std::fprintf(stderr, "maya-hy4: HY4_HOT: %s\n", err.c_str());
-    m->lend_unpause();
-    // (HY4_KV_GROW: the cache's room past the conversation and kGrowRoom more positions lent to experts)
+    // Filling spare KV rows also uses h_stage. Keep prompt-lending copiers paused through both fills.
     if (m->grow_any() && !m->grow_set(m->end + Impl::kGrowRoom, err))
         std::fprintf(stderr, "maya-hy4: HY4_KV_GROW: %s\n", err.c_str());
+    m->lend_unpause();
 }
 
 int Model::vocab() const { return m->g.n_vocab; }

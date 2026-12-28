@@ -180,10 +180,16 @@ int test_off_reason() {
         g.gpu_fetch = true;
         CHECK(same(hy4::lend_off_reason(g), kFetch));
     }
-    {   // F2: HY4_KV_GROW refused
+    {   // F2: HY4_KV_GROW refused unless the two pools use separate layers
         hy4::LendGate g = on();
         g.kv_grow = true;
         CHECK(same(hy4::lend_off_reason(g), kGrow));
+        g.split_layers = true;
+        CHECK(hy4::lend_off_reason(g) == nullptr);
+        g.experts_outside = false;
+        CHECK(same(hy4::lend_off_reason(g), "no eligible layers outside HY4_KV_GROW"));
+        g.gpu_fetch = true;
+        CHECK(same(hy4::lend_off_reason(g), kFetch));
     }
     {   // chunk <= window: refused at and below; one past is on
         hy4::LendGate g = on();
