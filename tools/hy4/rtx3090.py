@@ -4,10 +4,16 @@ import copy
 import json
 from pathlib import Path
 
-SEED = Path(__file__).resolve().parents[2] / "data/hy4-hot-seed/hy4-expert-hot-Hy4-Flash-Maya-M.bin"
+if __package__:
+    from .hy41_seed import PRIOR as SEED, load_seed
+else:
+    from hy41_seed import PRIOR as SEED, load_seed
 
 
-def configure(source, output, *, ranked=True):
+CALIBRATED = SEED.parent / "rtx3090" / "hy41-maya-m.bin"
+
+
+def configure(source, output, *, ranked=True, seed=None, lend=False):
     cfg = copy.deepcopy(source)
     args = cfg["args"]
     if (cfg.get("installer", {}).get("hy4_quant") != "41-maya-m"
@@ -28,12 +34,20 @@ def configure(source, output, *, ranked=True):
             args.extend([key, value])
     env = cfg["env"] = dict(cfg.get("env") or {})
     env.update(HY4_HOT="0", HY4_STREAM_NT="1", HY4_ATTN_SUB="128", HY4_Q4X="0", MAYA_VRAM_LATE_MB="448")
+    if lend:
+        if not ranked or any(int(env.get(v, "0")) for v in ("HY4_KV_GROW", "HY4_PSTREAM")):
+            raise ValueError("Use --lend with a ranked seed and without KV growth or pinned streaming")
+        env.update(HY4_LEND="1", HY4_LEND_DFLY="1", HY4_LEND_ASYNC="0")
+    if not ranked and seed is not None:
+        raise ValueError("A custom seed requires ranked placement")
     if ranked:
-        # A missing private file selects the bundled seed. Leave learned scores untouched.
+        seed = SEED if seed is None else seed.resolve()
+        load_seed(seed)
+        # A missing private file selects the chosen seed. Leave learned scores untouched.
         scores = output.with_suffix(".hot.bin")
-        if not SEED.is_file() or scores.exists() or scores.is_symlink():
-            raise ValueError("The bundled seed must exist and the new config needs an unused .hot.bin path")
-        env.update(HY4_HOT="1", HY4_HOT_FILE=str(scores.absolute()), HY4_HOT_SEED=str(SEED),
+        if scores.exists() or scores.is_symlink():
+            raise ValueError("The new config needs an unused .hot.bin path")
+        env.update(HY4_HOT="1", HY4_HOT_FILE=str(scores.absolute()), HY4_HOT_SEED=str(seed),
                    HY4_HOT_SWAPS="0", HY4_HOT_LEARN="0")
     cfg["log"] = str(output.absolute().with_suffix(".log"))
     return cfg
@@ -43,12 +57,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--placement", choices=("ranked", "first"), default="ranked",
-                        help="Use the shipped Hy4 Maya-M ranking or keep the first 84 experts per layer")
+    parser.add_argument("--placement", choices=("ranked", "first", "calibrated"), default="ranked",
+                        help="Use the shipped ranking, file order, or the calibrated Hy4.1 Maya-M ranking")
+    parser.add_argument("--seed", type=Path, help="Custom HY4HOT1 seed from hy41_seed.py for ranked placement")
+    parser.add_argument("--lend", action="store_true", help="Reuse prompt-only GPU buffers during decode")
     args = parser.parse_args()
+    if args.seed and args.placement != "ranked":
+        parser.error("--seed is only valid with ranked placement")
+    seed = CALIBRATED if args.placement == "calibrated" else args.seed
     try:
         cfg = configure(json.loads(args.source.read_text(encoding="utf-8")), args.output,
-                        ranked=args.placement == "ranked")
+                        ranked=args.placement != "first", seed=seed, lend=args.lend)
         with args.output.open("x", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
             f.write("\n")

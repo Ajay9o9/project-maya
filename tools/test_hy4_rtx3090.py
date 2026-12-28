@@ -46,6 +46,25 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             rtx3090.configure(self.source, self.out)
 
+    def test_calibrated_cli(self):
+        src = self.out.with_name("source.json")
+        src.write_text(json.dumps(self.source))
+        cmd = [sys.executable, rtx3090.__file__, str(src), str(self.out), "--placement", "calibrated", "--lend"]
+        subprocess.run(cmd, check=True)
+        env = json.loads(self.out.read_text())["env"]
+        self.assertEqual(Path(env["HY4_HOT_SEED"]), rtx3090.CALIBRATED)
+        self.assertEqual(env["HY4_LEND"], "1")
+        self.assertEqual(env["HY4_LEND_DFLY"], "1")
+        self.assertEqual(env["HY4_LEND_ASYNC"], "0")
+        self.assertNotIn("HY4_LEND", self.source["env"])
+
+    def test_lend_requires_compatible_layout(self):
+        for var in ("HY4_KV_GROW", "HY4_PSTREAM"):
+            with self.assertRaises(ValueError):
+                rtx3090.configure(dict(self.source, env={var: "1"}), self.out, lend=True)
+        with self.assertRaises(ValueError):
+            rtx3090.configure(self.source, self.out, ranked=False, lend=True)
+
     def test_no_overwrite(self):
         original = json.dumps(self.source)
         self.out.write_text(original)
