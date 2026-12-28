@@ -14,7 +14,7 @@ CALIBRATED = SEED.parent / "rtx3090" / "hy41-maya-m.bin"
 
 
 def configure(source, output, *, ranked=True, seed=None, lend=False, adaptive=False,
-              cpu_pipeline=False):
+              cpu_pipeline=False, warm_cache=False):
     cfg = copy.deepcopy(source)
     args = cfg["args"]
     if (cfg.get("installer", {}).get("hy4_quant") != "41-maya-m"
@@ -49,6 +49,12 @@ def configure(source, output, *, ranked=True, seed=None, lend=False, adaptive=Fa
         if any(int(env.get(v, "0")) for v in ("HY4_LANE_SMALL_FAST", "HY4_LANE_WAVE")) or "HY4_PROF" in env:
             raise ValueError("Use --cpu-pipeline without wave scheduling, small fast mode or profiling")
         env["HY4_LANE_PIPE"] = "1"
+    if warm_cache:
+        if (not ranked or "HY4_NO_WARMUP" in env or any(k in args for k in ("--pin-engram", "--pin-experts")) or
+                any(int(env.get(v, "0")) for v in ("HY4_EG_POPULATE", "HY4_LANE_WARM", "HY4_PSTREAM",
+                                                  "HY4_PIN_EXPERTS", "HY4_PIN_ENGRAM"))):
+            raise ValueError("Synchronous warm-up requires unpinned ranked experts and no background warm-up")
+        env.update(HY4_LANE_WARM_SYNC="3", HY4_LANE_STAGE_SLOTS="64", HY4_ENGRAM_ODIRECT="1")
     if not ranked and seed is not None:
         raise ValueError("A custom seed requires ranked placement")
     if ranked:
@@ -76,6 +82,9 @@ def main():
                         help="Lend spare KV and prompt buffers and refresh temporary slots during decode")
     parser.add_argument("--cpu-pipeline", action="store_true",
                         help="Schedule CPU expert projections in one queue during decode on a single NUMA node")
+    parser.add_argument("--warm-cache", action="store_true",
+                        help="On Linux, warm CPU experts at startup, reduce pinned staging and request direct "
+                             "Engram reads")
     args = parser.parse_args()
     if args.seed and args.placement != "ranked":
         parser.error("--seed is only valid with ranked placement")
@@ -83,7 +92,7 @@ def main():
     try:
         cfg = configure(json.loads(args.source.read_text(encoding="utf-8")), args.output,
                         ranked=args.placement != "first", seed=seed, lend=args.lend, adaptive=args.adaptive,
-                        cpu_pipeline=args.cpu_pipeline)
+                        cpu_pipeline=args.cpu_pipeline, warm_cache=args.warm_cache)
         with args.output.open("x", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
             f.write("\n")

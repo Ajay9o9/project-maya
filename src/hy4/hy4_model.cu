@@ -32,6 +32,7 @@
 #include "hy4_eg_threads.hpp"
 #include "hy4_eg_join.hpp"
 #include "hy4_lane.hpp"
+#include "hy4_lane_pages.hpp"
 #include "hy4_lend.hpp"
 #include "hy4_lend_policy.hpp"
 #include "hy4_tp.hpp"
@@ -65,6 +66,7 @@
 #if defined(__linux__)
 #include <unistd.h>
 #include <sys/mman.h>
+#include <fcntl.h>
 #endif
 #include <cuda_runtime.h>
 
@@ -932,7 +934,7 @@ struct Model::Impl {
         int* d_ids = nullptr;
         float *d_w = nullptr, *d_lat = nullptr, *d_cpu = nullptr;
         bool mapped = false;
-        uint8_t* h_stage = nullptr;    // (pinned: a pass of streamed experts, kStage blobs)
+        uint8_t* h_stage = nullptr;    // pinned host_stage slots for a pass of streamed experts
         int* h_pmap = nullptr;
         int* h_pmap2 = nullptr;        // (HY4_STREAM_PIPE: experts_streamed's second half's map)
         std::vector<CpuEntry> lane_entries;
@@ -2734,7 +2736,8 @@ struct Model::Impl {
     // --chunk auto: the chunks tried above kChunkBase, largest first (hy4_plan.hpp's chunk_pick)
     static constexpr int kChunkBase = 1024;
     static constexpr int kChunks[2] = {4096, 2048};
-    static constexpr int kStage = 128;   // (a prompt's streamed experts a pass)
+    static constexpr int kStage = 128;   // capacity of the normal single-GPU staging area
+    int host_stage = kStage;             // slots in the pinned CPU buffer, an even number
     static constexpr int kPs = 96;       // (HY4_PSTREAM: experts a pass, at most - its second buffer's slots)
     char ps_route[160] = {0};           // (its INFO line about the route)
     bool ps_want = [] { const char* v = std::getenv("HY4_PSTREAM"); return v && std::atoi(v) != 0; }();   // (off; =1: on)
@@ -7066,7 +7069,18 @@ struct Model::Impl {
             }
             size_t blob = 0;
             for (const Layer& l : lane_layers()) blob = std::max(blob, l.blob);
-            CK(cudaMallocHost(&sh[0].h_stage, blob * kStage));
+            // Leave the GPU arena intact. Its unused space holds additional
+            // experts during decode. Keep the original layout for other modes.
+            const char* stage_env = std::getenv("HY4_LANE_STAGE_SLOTS");
+            host_stage = lane_stage_slots(stage_env, kStage, G.size() == 1 && tp <= 1 && !ps_want &&
+                                          !hs_on && o.gpu_fetch.empty() && !std::getenv("HY4_FETCH") && n_seq_ == 1);
+            if (host_stage != kStage) {
+                char sb[128];
+                std::snprintf(sb, sizeof sb, "INFO HY4_LANE_STAGE_SLOTS: %d pinned CPU slots (%.1f MiB)",
+                              host_stage, (double) blob * host_stage / 1048576.0);
+                info.push_back(sb);
+            }
+            CK(cudaMallocHost(&sh[0].h_stage, blob * host_stage));
             stage_blob = blob;
             CK(cudaMallocHost(&sh[0].h_pmap, sizeof(int) * g.n_expert));
             for (size_t gi = 0; gi < G.size(); ++gi) {   // (the staging slots where a GPU holds such layers)
@@ -7078,7 +7092,7 @@ struct Model::Impl {
                     !G[gi].alloc(G[gi].pmap, (size_t) g.n_expert, err))
                     return false;
                 // the GPU's PCIe as streaming sees it: the pinned bounce to the staging slots
-                const size_t probe_slots = (size_t) (G.size() > 1 ? tp_stage_cap() : kStage);
+                const size_t probe_slots = (size_t) (G.size() > 1 ? tp_stage_cap() : host_stage);
                 CK(cudaMemcpy(G[gi].stage, sh[0].h_stage, blob * probe_slots, cudaMemcpyHostToDevice));
                 const double t0 = now_s();
                 for (int r = 0; r < 2; ++r)
@@ -11907,8 +11921,8 @@ struct Model::Impl {
                 if (a <= 0) continue;
                 CK(cudaSetDevice(gp.dev));
                 uint8_t* base = l.experts - (size_t) a * l.blob;
-                for (int b0 = 0; b0 < a; b0 += kStage) {   // (the new slots' bytes first; the tables after)
-                    const int nb = std::min<int>(kStage, a - b0);
+                for (int b0 = 0; b0 < a; b0 += host_stage) {   // copy the new slots before their tables
+                    const int nb = std::min<int>(host_stage, a - b0);
                     auto gather = [&](int it) {
                         const int i = it / 3, role = it % 3;
                         const size_t e = (size_t) cand[(size_t) (b0 + i)];
@@ -11954,6 +11968,121 @@ struct Model::Impl {
         return grow_set(std::min<int64_t>(o.max_ctx, (p1 + kGrowStep - 1) / kGrowStep * kGrowStep + kGrowStep),
                         err, !lend_on);
     }
+    // This optional synchronous warm-up differs from HY4_LANE_WARM in two
+    // ways. Keep CPU copies of every borrowed expert and advise away file
+    // pages belonging solely to permanent GPU copies. The pages stay evictable.
+    void warm_lane_sync() {
+        const char* asked = std::getenv("HY4_LANE_WARM_SYNC");
+        if (!asked || std::atoi(asked) <= 0) return;
+#if defined(__linux__)
+        if (!lane || G.size() != 1 || tp > 1 || n_seq_ != 1 || fx.mode || fetch_pending() || ps.on ||
+            placer.joinable() || eg_populator.joinable() || q4x_builder.joinable() || lane->nodes() != 1 ||
+            o.trial || o.pin_experts || o.pin_engram || !hot.on || hot.max_swaps || !hot.loaded ||
+            hot.learn || (lend_on && lend_async) || ::sysconf(_SC_PAGESIZE) != (long) LanePagePlan::page) {
+            info.push_back("INFO HY4_LANE_WARM_SYNC: disabled for this configuration");
+            return;
+        }
+
+        LanePagePlan plan;
+        const auto add = [&](const uint8_t* ptr, size_t bytes, bool permanent) {
+            for (size_t file = 0; file < pk.map.size(); ++file) {
+                const uintptr_t off = (uintptr_t) ptr - (uintptr_t) pk.map[file];
+                if (off < pk.map_bytes[file]) return plan.add(file, pk.map_bytes[file], off, bytes, permanent);
+            }
+            return false;
+        };
+        for (const Layer& l : lane_layers()) {
+            if (!l.partial() || l.mtp || l.dense) continue;
+            const CpuExperts& ex = l.cex;
+            if (ex.step || ex.blobp || !ex.gate || !ex.up || !ex.down) return;
+            for (size_t i = 0; i < l.slot_of.size(); ++i) {
+                const int slot = l.slot_of[i];
+                const bool permanent = slot >= l.grow_k && slot < l.n_res;
+                if (!add(ex.G(i), ex.g_stride, permanent) || !add(ex.U(i), ex.g_stride, permanent) ||
+                    !add(ex.D(i), ex.d_stride, permanent)) return;
+            }
+        }
+        // Keep a single host copy when DFly has already staged the complete
+        // embedding table in CPU-readable mapped memory for the GPU.
+        const bool share_tokens = df.on && df.tok_mapped && df.tok_h;
+        std::vector<bool> trunk(pk.map.size(), false);
+        for (const auto r : plan.read) trunk[r.file] = true;
+        for (const auto& kv : pk.t) {
+            const Tensor& t = kv.second;
+            if (t.file < 0 || (size_t) t.file >= trunk.size() || !trunk[(size_t) t.file]) continue;
+            if (t.name.compare(0, 4, "blk.") != 0 && t.name != "output.weight" &&
+                !(share_tokens && t.name == "token_embd.weight"))
+                continue;
+            if (t.name.find("_exps") != std::string::npos || t.name.find("engram") != std::string::npos) continue;
+            if (!t.bytes || !plan.add((size_t) t.file, pk.map_bytes[(size_t) t.file], t.off, t.bytes, true)) return;
+        }
+        if (!plan.finish()) {
+            info.push_back("INFO HY4_LANE_WARM_SYNC: no disjoint page ranges");
+            return;
+        }
+        const size_t bytes = plan.bytes();
+        const uint64_t available = ram_available();
+        if (!available || bytes >= available || available - bytes < (uint64_t(1) << 30)) {
+            info.push_back("INFO HY4_LANE_WARM_SYNC: skipped, insufficient available RAM");
+            return;
+        }
+        const auto ptr = [&](const LanePageSpan& r) { return (void*) (pk.map[r.file] + r.begin); };
+        const auto trim = [&]() {
+            int fd = -1;
+            size_t file = pk.map.size();
+            for (const auto r : plan.discard) {
+                if (file != r.file) {
+                    if (fd >= 0) ::close(fd);
+                    file = r.file;
+                    fd = ::open(pk.file_path((int) file).c_str(), O_RDONLY | O_CLOEXEC);
+                }
+                if (fd < 0) continue;
+                (void) ::madvise(ptr(r), r.size(), MADV_DONTNEED);
+                (void) ::posix_fadvise(fd, (off_t) r.begin, (off_t) r.size(), POSIX_FADV_DONTNEED);
+            }
+            if (fd >= 0) ::close(fd);
+        };
+
+        // The mapped table has model lifetime. Both access paths only read it.
+        if (share_tokens) tok_embd = df.tok_h;
+        const double start = now_s();
+        const int readers = std::min(4, std::atoi(asked));
+        Crew crew(readers);
+        trim();
+        std::vector<unsigned char> resident;
+        size_t absent = bytes;
+        int passes = 0;
+        while (passes < 7 && now_s() - start < 220 && absent && !placer_stop.load()) {
+            ++passes;
+            crew.start([&](int i) {
+                const size_t end = plan.read.size() * (i + 1) / readers;
+                for (size_t j = plan.read.size() * i / readers; j < end; ++j) {
+                    const auto r = plan.read[j];
+                    mm3::os::populate_mapped(ptr(r), r.size(), placer_stop);
+                }
+            });
+            crew.wait();
+            trim();
+            absent = 0;
+            for (const auto r : plan.read) {
+                resident.resize(1 + (r.size() - 1) / LanePagePlan::page);
+                if (::mincore(ptr(r), r.size(), resident.data()) != 0) {
+                    info.push_back("INFO HY4_LANE_WARM_SYNC: cannot check page residency");
+                    return;
+                }
+                for (unsigned char v : resident)
+                    if (!(v & 1)) absent += LanePagePlan::page;
+            }
+        }
+        char buf[192];
+        std::snprintf(buf, sizeof buf, "INFO HY4_LANE_WARM_SYNC: %.3f GiB of CPU experts, %.2f s to warm, "
+                      "passes=%d, %.3f MiB absent at load", bytes / 1073741824.0, now_s() - start, passes, absent / 1048576.0);
+        info.push_back(buf);
+#else
+        info.push_back("INFO HY4_LANE_WARM_SYNC: available on Linux only");
+#endif
+    }
+
     // HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts
     // as 256 tokens of history, else none.  On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)
     void hot_init() {
@@ -12186,7 +12315,7 @@ struct Model::Impl {
                 CK(cudaSetDevice(gp.dev));
                 uint8_t* sbuf = hs_on ? hs_swap : sh[0].h_stage;
                 const size_t sblob = hs_on ? hs_blob : stage_blob;
-                const size_t scap = hs_on ? 32 : kStage;
+                const size_t scap = hs_on ? 32 : host_stage;
                 for (size_t b0 = 0; b0 < mine.size(); b0 += scap) {
                     const size_t nb = std::min<size_t>(scap, mine.size() - b0);
                     auto gather = [&](int it) {
@@ -12490,10 +12619,10 @@ struct Model::Impl {
         CK(cudaSetDevice(gp.dev));
         CK(cudaStreamSynchronize(gp.s));
         adapt_incomplete = true;
-        constexpr int half = kStage / 2;
+        const int half = host_stage / 2;
         for (size_t a = 0; a < moves.size(); a += half) {
             const int count = (int) std::min<size_t>(half, moves.size() - a);
-            uint8_t* ring = sh[0].h_stage + (a % kStage) * stage_blob;
+            uint8_t* ring = sh[0].h_stage + (a % host_stage) * stage_blob;
             lane->parallel_for(3 * count, [&](int i) {
                 const auto& mv = moves[a + i / 3];
                 lend_role({-1, mv.layer, mv.new_expert}, ring + (size_t) (i / 3) * stage_blob, i % 3);
@@ -12605,7 +12734,7 @@ struct Model::Impl {
             LG[gi] = std::move(lg);
             gis.push_back((int) gi);
         }
-        if (gis.empty() || gis.size() > (size_t) (kStage / 2)) {
+        if (gis.empty() || gis.size() > (size_t) (host_stage / 2)) {
             LG.clear();
             info.push_back("INFO lend: off (no GPU with CPU-lane layers has room past its decode carve)");
             return true;
@@ -12613,7 +12742,7 @@ struct Model::Impl {
         lend_busy.assign((size_t) g.n_layer * NE, 0);
         // (the pinned blobs: h_stage's shared out, an even number a GPU, 64 at most - no pinned memory of their own;
         //  h_stage is a prompt's bounce, and HY4_HOT's at Model::idle - the copiers are held for both)
-        const int per = std::max(2, std::min(64, kStage / (int) gis.size()) & ~1);
+        const int per = std::max(2, std::min(64, host_stage / (int) gis.size()) & ~1);
         lend_threads = std::min(lend_threads, per / 2);
         for (size_t j = 0; j < gis.size(); ++j) {
             const int gi = gis[j];
@@ -13659,7 +13788,7 @@ struct Model::Impl {
         return true;
     }
 
-    // A prompt chunk's experts that are not in VRAM, streamed: the ones the chunk uses, in passes of kStage, each pass
+    // A prompt chunk's experts outside VRAM, streamed in passes of at most host_stage slots. Each pass
     // copied from the model's file into the pinned bounce (the CPU lane's threads) and on to the GPU's staging slots in
     // one copy, its sets run there and added to latout
     // (share: tensor parallel with the CPU lane, this member's share of the experts no member holds, from its own copy
@@ -13692,7 +13821,7 @@ struct Model::Impl {
         std::vector<int> u;
         for (int e = 0; e < ne; ++e)
             if (used[(size_t) e]) u.push_back(e);
-        const int sc = G.size() > 1 ? tp_stage_cap() : kStage;
+        const int sc = G.size() > 1 ? tp_stage_cap() : host_stage;
         int stage_base = 0, cache_member = -1;
         const size_t requested = u.size();
         if (l.tpm >= 0 && !u.empty()) {
@@ -13795,7 +13924,7 @@ struct Model::Impl {
         return true;
     }
 
-    // experts_streamed in two halves of kStage / 2 slots, in flight together (HY4_STREAM_PIPE=1; off by default: one pass at a time,
+    // experts_streamed in two half-size passes, in flight together (HY4_STREAM_PIPE=1; off by default: one pass at a time,
     // as before): the lane's threads copy pass i + 1 from the model's file into its half of the pinned bounce while
     // pass i crosses the bus on the copies' own stream, and its sets run on the layer's stream while pass i + 1
     // crosses.  A half's bounce is filled again once its copy is done (ev_in), its staging slots once its sets are
@@ -13810,7 +13939,7 @@ struct Model::Impl {
         return on;
     }
     bool streamed_pipe(Layer& l, Gpu& gp, int T, const std::vector<int>& u, std::string& err, bool use_lane = true) {
-        const int ne = g.n_expert, half = (G.size() > 1 ? tp_stage_cap() : kStage) / 2;
+        const int ne = g.n_expert, half = (G.size() > 1 ? tp_stage_cap() : host_stage) / 2;
         cudaStream_t s = gp.s;
         StageHost& S = shost();   // (HY4_PP: the calling stage's host buffers)
         if (gp.cs == nullptr) {
@@ -20716,6 +20845,7 @@ bool Model::load(const Options& o, std::string& err) {
     if (!(measure() && measure_pc() && m->lend_init(err) && m->snap_setup(err) &&
           m->pp_init(err)))   // (HY4_PP: gates, buffers and INFO line - after the warm-up)
         return false;
+    m->warm_lane_sync();
     return pr2_slots();   // (PR2) --parallel N: after all allocations, each extra conversation's cache/cursor set
 }
 

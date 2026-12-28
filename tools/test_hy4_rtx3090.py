@@ -69,7 +69,7 @@ class ConfigTest(unittest.TestCase):
         src = self.out.with_name("source.json")
         src.write_text(json.dumps(self.source))
         subprocess.run([sys.executable, rtx3090.__file__, str(src), str(self.out), "--placement",
-                        "calibrated", "--adaptive", "--cpu-pipeline"], check=True)
+                        "calibrated", "--adaptive", "--cpu-pipeline", "--warm-cache"], check=True)
         config = json.loads(self.out.read_text())
         env = config["env"]
         self.assertEqual(Path(env["HY4_HOT_SEED"]), rtx3090.CALIBRATED)
@@ -78,6 +78,9 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(env[key], "1")
         for key in ("HY4_LEND_ASYNC", "HY4_HOT_SWAPS", "HY4_HOT_LEARN", "HY4_Q4X"):
             self.assertEqual(env[key], "0")
+        self.assertEqual(env["HY4_LANE_WARM_SYNC"], "3")
+        self.assertEqual(env["HY4_LANE_STAGE_SLOTS"], "64")
+        self.assertEqual(env["HY4_ENGRAM_ODIRECT"], "1")
         self.assertEqual(env["CUSTOM"], "ok")
         self.assertEqual(config["args"][config["args"].index("--kv") + 1], "q8")
         self.assertEqual(config["args"][config["args"].index("--max-context") + 1], "262144")
@@ -87,17 +90,30 @@ class ConfigTest(unittest.TestCase):
         for lend in (True, False):
             env = rtx3090.configure(self.source, self.out, lend=lend)["env"]
             for key in ("HY4_LEND_PACK", "HY4_LEND_ADAPT", "HY4_KV_GROW", "HY4_LEND_SPLIT",
-                        "HY4_LANE_PIPE"):
+                        "HY4_LANE_PIPE", "HY4_LANE_WARM_SYNC", "HY4_LANE_STAGE_SLOTS", "HY4_ENGRAM_ODIRECT"):
                 self.assertNotIn(key, env)
 
     def test_incompatible_adaptive_flags(self):
-        with self.assertRaises(ValueError):
-            rtx3090.configure(self.source, self.out, ranked=False, adaptive=True)
+        for flag in ("adaptive", "warm_cache"):
+            with self.assertRaises(ValueError):
+                rtx3090.configure(self.source, self.out, ranked=False, **{flag: True})
         for flag, key in (("adaptive", "HY4_PSTREAM"), ("adaptive", "HY4_DFLY_DUMP"),
                           ("cpu_pipeline", "HY4_LANE_SMALL_FAST"), ("cpu_pipeline", "HY4_LANE_WAVE"),
-                          ("cpu_pipeline", "HY4_PROF")):
+                          ("cpu_pipeline", "HY4_PROF"), ("warm_cache", "HY4_LANE_WARM"),
+                          ("warm_cache", "HY4_PIN_EXPERTS"), ("warm_cache", "HY4_EG_POPULATE"),
+                          ("warm_cache", "HY4_NO_WARMUP")):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 rtx3090.configure(dict(self.source, env={key: "1"}), self.out, **{flag: True})
+        for key in ("--pin-experts", "--pin-engram"):
+            with self.assertRaises(ValueError):
+                rtx3090.configure(dict(self.source, args=self.source["args"] + [key]), self.out, warm_cache=True)
+
+    def test_warm_cache_does_not_require_the_adaptive_scheduler(self):
+        warm = rtx3090.configure(self.source, self.out, warm_cache=True)
+        self.assertEqual(warm["env"]["HY4_HOT_SWAPS"], "0")
+        self.assertEqual(warm["env"]["HY4_LANE_WARM_SYNC"], "3")
+        self.assertNotIn("HY4_LEND", warm["env"])
+        self.assertNotIn("HY4_LANE_STAGE_SLOTS", self.source["env"])
 
     def test_no_overwrite(self):
         original = json.dumps(self.source)
