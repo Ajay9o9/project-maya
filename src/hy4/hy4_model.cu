@@ -728,6 +728,14 @@ struct Gpu {
 struct Model::Impl {
     Options o;
     Pack pk;
+    // Used only while uploading weights from the first pack file. CPU experts
+    // keep using the mapping after the direct file descriptor closes.
+    WeightFile load_file;
+    std::atomic<size_t> load_direct_bytes{0};
+    std::atomic<bool> load_fallback{false};
+    bool direct_upload() const {
+        return load_file.active() && G.size() == 1 && tp <= 1 && !load_fallback.load(std::memory_order_relaxed);
+    }
     Geo g;
     std::vector<Layer> L;
     std::vector<Gpu> G;
@@ -2152,6 +2160,22 @@ struct Model::Impl {
     }
     bool upload(Gpu& gp, const Tensor& t, void*& dst, std::string& err) {
         if (!gp.alloc((uint8_t*&) dst, t.bytes, err)) return false;
+        if (t.file == 0 && t.bytes >= (1u << 18) && direct_upload()) {
+            WeightBuffer buf(8u << 20);
+            cudaError_t result = cudaSuccess;
+            const bool read = buf.read(load_file, t.off, t.bytes, [&](size_t off, const uint8_t* data, size_t len) {
+                result = cudaMemcpy((uint8_t*) dst + off, data, len, cudaMemcpyHostToDevice);
+                return result == cudaSuccess;
+            });
+            CK(result);
+            if (read) {
+                load_direct_bytes.fetch_add(t.bytes, std::memory_order_relaxed);
+                return true;
+            }
+            // Retry the entire tensor through the mapping, including any
+            // slices already copied before a short read.
+            load_fallback.store(true, std::memory_order_relaxed);
+        }
         CK(cudaMemcpy(dst, pk.data(t), t.bytes, cudaMemcpyHostToDevice));
         return true;
     }
@@ -5452,6 +5476,36 @@ struct Model::Impl {
 
     // (m, N: tensor-parallel member m of N's slice - its heads, its share of the dense and shared FFNs' widths, its
     //  slices of the routed experts - the rest whole; N 1: the whole layer)
+    // Gather the permanent GPU slots without filling the file cache with
+    // their host duplicates. Finish all readers before the normal loader
+    // overwrites an incomplete batch or submits the copy to CUDA.
+    bool load_expert_batch(const Layer& l, const Tensor& gate, const Tensor& up, const Tensor& down,
+                           size_t gb, size_t db, const int* experts, int count, uint8_t* host) {
+        if (!direct_upload() || gate.file || up.file || down.file || gate.bytes != gb * g.n_expert ||
+            up.bytes != gb * g.n_expert || down.bytes != db * g.n_expert) return false;
+        Crew readers(std::min(4, count * 3));
+        std::atomic<bool> ok{true};
+        readers.start([&](int worker) {
+            WeightBuffer buf(2u << 20);
+            for (int j = worker; j < 3 * count; j += readers.size()) {
+                const int part = j / count, i = j % count;
+                const Tensor& t = part == 0 ? gate : part == 1 ? up : down;
+                const size_t bytes = part == 2 ? db : gb;
+                uint8_t* dst = host + (size_t) i * l.blob + l.tr[part];
+                if (!buf.copy_to(load_file, t.off + (size_t) experts[i] * bytes, bytes, dst)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+        readers.wait();
+        if (!ok.load(std::memory_order_relaxed)) {
+            load_fallback.store(true, std::memory_order_relaxed);
+            return false;
+        }
+        load_direct_bytes.fetch_add((2 * gb + db) * (size_t) count, std::memory_order_relaxed);
+        return true;
+    }
     bool load_layer(Layer& l, std::string& err, int m = 0, int N = 1, int units = 0) {
         Gpu& gp = G[(size_t) l.gpu];
         CK(cudaSetDevice(gp.dev));
@@ -5661,7 +5715,9 @@ struct Model::Impl {
             std::vector<uint8_t> host(l.blob * 64);
             for (int s0 = 0; s0 < l.n_res; s0 += 64) {   // (slot s0 + i holds expert res[s0 + i])
                 const int ne = std::min(64, l.n_res - s0);
-                for (int i = 0; i < ne; ++i) {
+                const bool staged = !q4 && !round && !l.mtp && l.partial() && N == 1 &&
+                                    load_expert_batch(l, *tg, *tu, *td, gb, db, res.data() + s0, ne, host.data());
+                for (int i = 0; !staged && i < ne; ++i) {
                     uint8_t* b = host.data() + (size_t) i * l.blob;
                     const size_t e = (size_t) res[(size_t) (s0 + i)];
                     if (q4) {
@@ -6257,7 +6313,13 @@ struct Model::Impl {
             err = "--mtp and --dfly2: one drafter at a time (the MTP block, or the DFly2 drafter)";
             return false;
         }
-        if (!pk.load(o.pack, err)) return false;
+        const bool direct = EngramIo::parse_bool_env(std::getenv("HY4_LOAD_DIRECT"), false) && !o.trial &&
+                            !o.pin_experts && o.parallel == 1 && o.tp <= 1 && o.gpus.size() <= 1;
+        struct CloseLoader {
+            WeightFile& file;
+            ~CloseLoader() { file.close(); }
+        } close_loader{load_file};
+        if (!pk.load(o.pack, err, direct ? &load_file : nullptr)) return false;
         {   // (AMD: the prompt GEMMs' measured kernels - the pack's lt-picks.txt, or HY4_LT_STORE's file; empty: none kept)
             const char* ls = std::getenv("HY4_LT_STORE");
             lt::set_store(ls != nullptr ? ls : (o.pack + "/lt-picks.txt").c_str(), "HY4_LT_STORE");
@@ -6971,6 +7033,12 @@ struct Model::Impl {
             info.push_back(mtp_load_info(mtp_q8, mtp_kept, mtp_q4k, mtp_ge ? mtp_ge->type.c_str() : "", now_s() - tm));
         }
         if (o.dfly2 && !dfly_load(err)) return false;
+        if (direct) {
+            const size_t count = load_direct_bytes.load(std::memory_order_relaxed);
+            std::string msg = "INFO HY4_LOAD_DIRECT: " + std::to_string(count >> 20) + " MiB of GPU weights read directly";
+            if (!count || load_fallback.load(std::memory_order_relaxed)) msg += ", using mapped fallback";
+            info.push_back(std::move(msg));
+        }
         if (g.n_mtp == 0 && !o.dfly2)   // (a set without the MTP block - the public release's layout: every token by the model itself)
             info.push_back(std::string("INFO no MTP draft block in this model's files: decoding without drafts") +
                            (o.mtp ? " (--mtp has nothing to load)" : ""));

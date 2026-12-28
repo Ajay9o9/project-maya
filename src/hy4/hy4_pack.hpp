@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "mm3_os.hpp"
+#include "hy4_direct_load.hpp"
 
 namespace hy4 {
 
@@ -76,7 +77,7 @@ struct Pack {
     Geo g;
     Engram eg;
 
-    bool load(const std::string& pack_dir, std::string& err) {
+    bool load(const std::string& pack_dir, std::string& err, WeightFile* first = nullptr) {
         dir = pack_dir;
         std::ifstream gf(dir + "/hy4.txt");
         if (!gf) {
@@ -124,7 +125,8 @@ struct Pack {
         for (size_t i = 0; i < files.size(); ++i) {
             const std::string p = file_path((int) i);
             size_t sz = 0;
-            const uint8_t* m = mm3::os::map_file(p, sz);
+            const uint8_t* m = i == 0 && first ? first->map(p.c_str(), sz) : nullptr;
+            if (!m) m = mm3::os::map_file(p, sz);
             if (m == nullptr) {
                 err = p + ": cannot open or map";
                 return false;

@@ -14,7 +14,7 @@ CALIBRATED = SEED.parent / "rtx3090" / "hy41-maya-m.bin"
 
 
 def configure(source, output, *, ranked=True, seed=None, lend=False, adaptive=False,
-              cpu_pipeline=False, warm_cache=False, overlap_engram=False):
+              cpu_pipeline=False, warm_cache=False, overlap_engram=False, direct_load=False):
     cfg = copy.deepcopy(source)
     args = cfg["args"]
     if (cfg.get("installer", {}).get("hy4_quant") != "41-maya-m"
@@ -55,6 +55,10 @@ def configure(source, output, *, ranked=True, seed=None, lend=False, adaptive=Fa
                                                   "HY4_PIN_EXPERTS", "HY4_PIN_ENGRAM"))):
             raise ValueError("Synchronous warm-up requires unpinned ranked experts and no background warm-up")
         env.update(HY4_LANE_WARM_SYNC="3", HY4_LANE_STAGE_SLOTS="64", HY4_ENGRAM_ODIRECT="1")
+    if direct_load:
+        if "--pin-experts" in args or int(env.get("HY4_PIN_EXPERTS", "0")):
+            raise ValueError("Direct loading requires unpinned experts")
+        env["HY4_LOAD_DIRECT"] = "1"
     if overlap_engram:
         if ("--pin-engram" in args or "HY4_PROF" in env or int(env.get("HY4_EG_ASYNC", "1")) == 0 or
                 any(int(env.get(k, "0")) for k in ("HY4_EG_POPULATE", "HY4_PIN_ENGRAM", "HY4_PSTREAM",
@@ -93,6 +97,8 @@ def main():
                              "Engram reads")
     parser.add_argument("--overlap-engram", action="store_true",
                         help="On Linux, overlap direct Engram reads with GPU processing during prefill")
+    parser.add_argument("--direct-load", action="store_true",
+                        help="On Linux, keep permanent GPU weights out of the file cache during startup")
     args = parser.parse_args()
     if args.seed and args.placement != "ranked":
         parser.error("--seed is only valid with ranked placement")
@@ -101,7 +107,7 @@ def main():
         cfg = configure(json.loads(args.source.read_text(encoding="utf-8")), args.output,
                         ranked=args.placement != "first", seed=seed, lend=args.lend, adaptive=args.adaptive,
                         cpu_pipeline=args.cpu_pipeline, warm_cache=args.warm_cache,
-                        overlap_engram=args.overlap_engram)
+                        overlap_engram=args.overlap_engram, direct_load=args.direct_load)
         with args.output.open("x", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
             f.write("\n")

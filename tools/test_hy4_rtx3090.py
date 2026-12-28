@@ -129,6 +129,18 @@ class ConfigTest(unittest.TestCase):
             rtx3090.configure(dict(self.source, args=self.source["args"] + ["--pin-engram"]), self.out,
                               overlap_engram=True)
 
+    def test_direct_load(self):
+        cfg = rtx3090.configure(self.source, self.out, direct_load=True)
+        self.assertEqual(cfg["env"]["HY4_LOAD_DIRECT"], "1")
+        self.assertNotIn("HY4_LOAD_DIRECT", self.source["env"])
+        self.assertNotIn("HY4_LOAD_DIRECT", rtx3090.configure(self.source, self.out, warm_cache=True)["env"])
+        self.assertNotIn("HY4_LANE_WARM_SYNC", cfg["env"])
+        with self.assertRaises(ValueError):
+            rtx3090.configure(dict(self.source, args=self.source["args"] + ["--pin-experts"]), self.out,
+                              direct_load=True)
+        with self.assertRaises(ValueError):
+            rtx3090.configure(dict(self.source, env={"HY4_PIN_EXPERTS": "1"}), self.out, direct_load=True)
+
     def test_no_overwrite(self):
         original = json.dumps(self.source)
         self.out.write_text(original)
