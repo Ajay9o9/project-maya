@@ -15698,8 +15698,10 @@ struct Model::Impl {
             df.h_ctl[0] = tok; df.h_ctl[1] = (int) pos; df.h_ctl[2] = (int) row; df.h_ctl[3] = (int) ((pos - 1) % ring);
             CK(cudaMemcpyAsync(df.ctl, df.h_ctl, sizeof(int) * 4, cudaMemcpyHostToDevice, s));
             DflyGraphKey gkey{};
-            const bool gkey_ok = make_dfly_graph_key(cur_, n, df.n, df.snap, df.snap_nk, hring, [&](int li) {
+            // HY4_PROF synchronizes the stream at layer boundaries, which is illegal in capture.
+            const bool gkey_ok = !prof && make_dfly_graph_key(cur_, n, df.n, df.snap, df.snap_nk, hring, [&](int li) {
                 const Layer& dl = df.L[(size_t) li]; return DflyGraphLayerPtrs{dl.kv, dl.res > 0 ? dl.tag : nullptr, dl.res > 0 ? dl.hrows : nullptr}; }, gkey);
+            gkey.scratch_rows = hg.cT;
             auto run_body = [&](bool capturing) -> bool {
                 static const bool dfly_prof = std::getenv("HY4_DFLY_PROF") != nullptr;
                 const bool dpr = dfly_prof && !capturing && !(gkey_ok && df.graph_cache.lookup(gkey)) && df.rounds == 5;

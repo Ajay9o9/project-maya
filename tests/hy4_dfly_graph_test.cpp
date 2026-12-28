@@ -160,18 +160,19 @@ void test_multislot_isolation_and_pointer_invalidation() {
         }
     }
 
-    // Mutating ANY single baked pointer on slot 1 must invalidate slot 1's graph and destroy the old handle
+    // Mutating a baked pointer or scratch layout on slot 1 must invalidate slot 1's graph and destroy the old handle
     // without disturbing slots 0, 2, 3.
     int alt_buf = 0;
     const hy4::DflyGraphKey base1 = make_session_key(1, 5, sessions[1], true);
-    for (int field = 0; field < 6; ++field) {
+    for (int field = 0; field < 7; ++field) {
         hy4::DflyGraphKey mutated = base1;
         if (field == 0) mutated.snap = &alt_buf;
         else if (field == 1) mutated.snap_nk = &alt_buf;
         else if (field == 2) mutated.hring = &alt_buf;
         else if (field == 3) mutated.layers[2].kv = &alt_buf;
         else if (field == 4) mutated.layers[4].tag = &alt_buf;
-        else mutated.layers[0].hrows = &alt_buf;
+        else if (field == 5) mutated.layers[0].hrows = &alt_buf;
+        else mutated.scratch_rows = 16;
 
         CHECK(cache.lookup(mutated) == nullptr);
         const size_t before_live = live.size();
