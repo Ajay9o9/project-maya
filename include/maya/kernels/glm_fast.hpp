@@ -265,8 +265,10 @@ void mla_q_abs(const float* q, int64_t q_stride, const uint16_t* wk_b, int n_hea
 bool mla_attend(const float* q_abs, const uint16_t* lat, const int* cells, int n_sel, int n_head, int qk_nope,
                 int kv_lora, float* ctx, cudaStream_t s, bool lat_q8);
 /// mla_attend of T tokens in a few launches (up to kMlaTokMax tokens each; the tensor-core attention: NVIDIA sm_80+,
+/// and on Volta the v70 rows kernel for T > 1 - the verify window's batched call; a single token keeps mla_decode_v70;
 /// kv_lora 512): token t's q_abs at q_abs + t * q_stride, its n_sel[t] cells at cells + t * c_stride, its ctx at
-/// ctx + t * ctx_stride - each token's sums mla_attend's bit for bit.  false: not available here (mla_attend per token)
+/// ctx + t * ctx_stride - each token's sums mla_attend's bit for bit on sm_80, mla()'s v70 arithmetic to rounding on
+/// Volta.  false: not available here (mla_attend per token)
 constexpr int kMlaTokMax = 8;
 bool mla_attend_batch(const float* q_abs, int64_t q_stride, const uint16_t* lat, const int* cells, int64_t c_stride,
                       const int* n_sel, int T, int n_head, int qk_nope, int kv_lora, float* ctx, int64_t ctx_stride,
@@ -274,8 +276,9 @@ bool mla_attend_batch(const float* q_abs, int64_t q_stride, const uint16_t* lat,
 /// mla_attend_batch for tokens of DIFFERENT sequences (the batched rows of several conversations): token t's latents at
 /// lat[t] and its n_sel[t] cells at cells[t] (each its own cache: the resident rows, or a streamed layer's slot rows),
 /// the partials in the caller's `part` (mla_rows_part_floats() a token, room for part_tokens tokens: launches of
-/// min(part_tokens, kMlaTokMax) tokens) - each token's sums mla_attend's bit for bit.  false: not available here
-/// (mla_rows_ok), nothing launched
+/// min(part_tokens, kMlaTokMax) tokens).  On sm_80 each token's sums are mla_attend's bit for bit; on Volta
+/// (mla_rows_ok's v70 tier) they are mla()'s v70 arithmetic to rounding, the rows' splits being their own 16 slots.
+/// false: not available here (mla_rows_ok), nothing launched
 size_t mla_rows_part_floats(int n_head, int kv_lora);
 bool mla_rows_ok(int kv_lora);
 bool mla_attend_rows(const float* q_abs, int64_t q_stride, const uint16_t* const* lat, const int* const* cells,
@@ -304,6 +307,9 @@ constexpr int kSpares = 3;
 struct MoeDev {
     unsigned long long* tab = nullptr;         // [3 tables, see above]
     const uint8_t* helper_owned = nullptr;      // optional GLM helper ownership, checked before primary admission
+    const unsigned long long* helper_ptr = nullptr; // optional [n_keys] helper device pointers (HIP peer mailbox)
+    void* peer_req = nullptr;                   // optional coherent PeerReq* for direct GPU-to-GPU helper dispatch
+    const void* peer_xq = nullptr;              // optional block_q8_1* activation for direct GPU-to-GPU helper dispatch
     int n_keys = 0;                            // N = n_layers * n_expert
     unsigned long long* scratch = nullptr;     // [8] VRAM slots for fetched experts that could not be promoted
     unsigned long long* plan_ptr = nullptr;    // [8]
@@ -387,6 +393,7 @@ struct MoeRequest {
     int win_n;                   // a batched verify window's tokens (0: not one): their CPU lanes may run at once
     int win_rows;                // ... a batched rows step's group instead (MAYA_GLM_GROUP_EXPERTS): win the row,
     int pad_;                    //     win_n the rows; their CPU lanes merged on this part's own pool
+                                 // pad_: a provisional route's (serial << 4) | t (ProvLog below; 0: not one)
     float x[kMaxEmbd];           // the FFN input, written only when cpu_mask != 0
 };
 /// A ring sized from the model (fast_setup on HIP): each entry MoeRequest's fields + n_embd floats of x (rounded up to
@@ -449,7 +456,34 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
                const float* const* ahead_bias = nullptr, int n_ahead = 0, int skip_from = 8,
                unsigned long long cpu_plan = 0, int promote_min = 0, int pf_rank = 0, int near_n = 0, int win = 0,
                unsigned int* scr_used = nullptr, int win_n = 0, int disk_skip_from = 8, float disk_skip_w = 0.0f,
-               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp, int scr_slots = 8);
+               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp, int scr_slots = 8,
+               int* prov = nullptr, int prov_t = 0);
+/// PROVISIONAL ROUTES: a pipelined window's tokens after its first (prov_t >= 1) may be past a wrong draft, and
+/// whether such a token ran or skipped its work is timing (each part reads the cancel when its stream reaches the
+/// token).  So none of them may leave a lasting trace in the expert tiers before the window is committed: their CPU-lane
+/// route counts are deferred (the plan reads count + 1, as the increment would have given), and each spare they claim
+/// (a promotion, a next-layer prefetch) is logged; prov_commit then undoes the cancelled tokens' claims - exactly the
+/// state a skipped token leaves - and adds the kept tokens' counts.  The request's pad_ carries (serial << 4) | t, so the
+/// host defers its own bookkeeping the same way.  `prov` (device): [0] the window's serial (prov_tag), [1] the log's
+/// stride in layers, then at kProvHead bytes the log, one ProvLog a (token, layer).
+struct ProvLog {
+    int stamp;                    // the window's serial when written (an older window's entry is ignored)
+    int n_pr, n_pf, pad;
+    int cnt[8];                   // the keys whose route count was deferred (-1: none)
+    int pr_key[8], pr_sp[8];      // promotions: tab key, the spare index of this layer it took ...
+    unsigned long long pr_ptr[8]; // ... and that spare's slot
+    int pf_key[8], pf_sp[8];      // next-layer prefetch claims: tab key, the spare index of the next layer ...
+    unsigned long long pf_ptr[8]; // ... and its slot
+};
+constexpr size_t kProvHead = 64;
+constexpr unsigned int kProvSerMask = 0x7ffffffu;   // (serial << 4 | t in an int)
+inline size_t prov_bytes(int layers, int tokens) { return kProvHead + (size_t) layers * tokens * sizeof(ProvLog); }
+/// One thread: prov[0] = serial (a window's first token, on each part's stream).
+void prov_tag(int* prov, int serial, cudaStream_t s);
+/// A provisional window's commit on one part (its stream, behind every token of the window): the claims of tokens
+/// keep..T-1 undone, the counts of tokens 1..keep-1 added (dcnt may be null), layers [l0, l1).
+void prov_commit(int* prov, int serial, int T, int keep, int l0, int l1, unsigned long long* tab, int n_keys,
+                 unsigned int* dcnt, cudaStream_t s);
 /// A verify window's MoE layer with each distinct expert computed ONCE: the T tokens were routed one after another into
 /// their own plan arrays (moe_route with win = t and a scr_used word, so no two of them land in one scratch slot - the
 /// word's bit 31 says one did), then moe_win_experts groups the entries by expert slot, reads each expert's gate/up and

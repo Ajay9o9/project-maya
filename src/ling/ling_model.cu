@@ -594,6 +594,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         CK(cudaStreamCreateWithFlags(&gp.s, cudaStreamNonBlocking));
         CK(cudaStreamCreateWithFlags(&gp.s_copy, cudaStreamNonBlocking));
         CK(cudaStreamCreateWithFlags(&gp.s_d2h, cudaStreamNonBlocking));
+        CK(cudaStreamCreateWithFlags(&gp.s_xfer, cudaStreamNonBlocking));
         CKBLAS(cublasCreate(&gp.blas));
         CKBLAS(cublasSetStream(gp.blas, gp.s));
         CK(cudaEventCreateWithFlags(&gp.ev_xfer, cudaEventDisableTiming));
@@ -620,10 +621,30 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             gp.numa_node = sys::gpu_numa_node(bus_id);
         }
         if (gp.numa_node < 0 && !cpu_topo_.node_ids.empty()) gp.numa_node = cpu_topo_.node_ids[0];
-        const int m0 = (n_moe * gi) / ngpu;
-        const int m1 = (n_moe * (gi + 1)) / ngpu;
-        gp.l0 = gi == 0 ? 0 : (c.n_dense_lead + m0);
-        gp.l1 = c.n_dense_lead + m1;
+        if (!o_.layer_split.empty()) {
+            if (o_.layer_split.size() != (size_t) ngpu) {
+                throw std::runtime_error("maya-ling: --layer-split count (" + std::to_string(o_.layer_split.size()) +
+                                         ") must match GPU count (" + std::to_string(ngpu) + ")");
+            }
+            int sum = 0;
+            for (int v : o_.layer_split) {
+                if (v < 1) throw std::runtime_error("maya-ling: --layer-split entries must be >= 1");
+                sum += v;
+            }
+            if (sum != c.n_layers) {
+                throw std::runtime_error("maya-ling: --layer-split sum (" + std::to_string(sum) +
+                                         ") must equal model layers (" + std::to_string(c.n_layers) + ")");
+            }
+            int cur = 0;
+            for (int k = 0; k < gi; ++k) cur += o_.layer_split[(size_t) k];
+            gp.l0 = cur;
+            gp.l1 = cur + o_.layer_split[(size_t) gi];
+        } else {
+            const int m0 = (n_moe * gi) / ngpu;
+            const int m1 = (n_moe * (gi + 1)) / ngpu;
+            gp.l0 = gi == 0 ? 0 : (c.n_dense_lead + m0);
+            gp.l1 = c.n_dense_lead + m1;
+        }
     }
     if (ngpu > 1) {
         std::ostringstream go;
@@ -633,6 +654,14 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         }
         std::fprintf(stderr, "ling gpus: order=[%s] auto_sort=%s\n", go.str().c_str(),
                      o_.auto_sort_gpus ? "on" : "off");
+        if (!o_.layer_split.empty()) {
+            std::ostringstream ls;
+            for (int gi = 0; gi < ngpu; ++gi) {
+                if (gi > 0) ls << " ";
+                ls << "GPU" << gpus_[(size_t) gi].dev << ":" << gpus_[(size_t) gi].l0 << "-" << (gpus_[(size_t) gi].l1 - 1);
+            }
+            std::fprintf(stderr, "ling layer-split: %s\n", ls.str().c_str());
+        }
     }
     if (cpu_topo_.numa_nodes > 1) {
         std::ostringstream nm;
@@ -801,17 +830,22 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     }
 
     // Allocate trunk decode + window + prefill scratch BEFORE MTP load so trunk plan is 100% invariant to --mtp!
-    const size_t reserve_b = o_.reserve_gb > 0.0 ? (size_t) (o_.reserve_gb * (double) (1ULL << 30)) : 0u;
+    auto reserve_bytes_of = [this](int gi) -> size_t {
+        const double gb = o_.reserve_of((size_t) gi);
+        return gb > 0.0 ? (size_t) (gb * (double) (1ULL << 30)) : 0u;
+    };
     int P = std::max(1, std::min(o_.prefill_chunk, o_.ctx));
     if (o_.repeatable) {
         P = std::min(P, 512);
     } else {
         size_t min_free_b = (size_t) -1;
-        for (const auto& gp : gpus_) {
+        for (int gi = 0; gi < ngpu; ++gi) {
+            const Gpu& gp = gpus_[(size_t) gi];
             set_dev(gp.dev);
             size_t fb = 0, tb = 0;
             if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
-                const size_t eff = fb > reserve_b ? fb - reserve_b : 0u;
+                const size_t reserve_b = reserve_bytes_of(gi);
+                const size_t eff       = fb > reserve_b ? fb - reserve_b : 0u;
                 min_free_b = std::min(min_free_b, eff);
             }
         }
@@ -908,6 +942,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         gp.d_iota = (int*) dev_alloc(gp, (size_t) o_.ctx * sizeof(int));
         k::fill_iota(gp.d_iota, o_.ctx, gp.s);
         k::mla_dec_wmma_init();
+        hy::rms_reserve();   // (#2053: pre-allocate per-device rms_wsum_buf before any decode graph capture)
 
         gp.fxs.eptr = (unsigned long long*) dev_alloc(gp, (size_t) c.n_expert * sizeof(unsigned long long));
         gp.fxs.who = (int*) dev_alloc(gp, (size_t) Wcap * 16 * sizeof(int));
@@ -995,6 +1030,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         set_dev(gp.dev);
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
+        const size_t reserve_b   = reserve_bytes_of(gi);
         const size_t eff_free_b = free_b > reserve_b ? free_b - reserve_b : 0u;
         size_t gpu_kv_b = 0;
         for (int il = gp.l0; il < gp.l1; ++il) gpu_kv_b += c.kda[il] ? kda_per_layer : kv_per_mla;
@@ -1006,7 +1042,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         std::fprintf(stderr,
                      "CUDA%d VRAM before the expert pool: used %.2f GiB, free %.2f GiB (reserve %.2f GiB), "
                      "state/KV (%d ctx) %.2f GiB\n",
-                     gp.dev, used_before_gib, eff_free_gib, o_.reserve_gb, o_.ctx, kv_gib);
+                     gp.dev, used_before_gib, eff_free_gib, o_.reserve_of((size_t) gi), o_.ctx, kv_gib);
 
         // Leave 1.25 GiB headroom (includes optional MTP dense+KV ~0.35 GiB on last GPU so MTP never changes trunk plan!)
         const double headroom = 1.25 * (double) (1ULL << 30);
@@ -1035,9 +1071,15 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     total_kv_gb_ = total_kv_b / (double) (1ULL << 30);
 
     {
-        char spb[256];
-        std::snprintf(spb, sizeof spb, "ling start-plan: ctx=%d kv=%s trunk_vram_slots=%zu/%zu reserve_gb=%.2f",
-                      o_.ctx, o_.kv_q8 ? "q8" : "f16", total_vram_experts, total_experts, o_.reserve_gb);
+        std::string res;
+        char        rb[32];
+        for (int gi = 0; gi < ngpu; ++gi) {
+            std::snprintf(rb, sizeof rb, "%s%.2f", gi ? "," : "", o_.reserve_of((size_t) gi));
+            res += rb;
+        }
+        char spb[512];
+        std::snprintf(spb, sizeof spb, "ling start-plan: ctx=%d kv=%s trunk_vram_slots=%zu/%zu reserve_gb=%s",
+                      o_.ctx, o_.kv_q8 ? "q8" : "f16", total_vram_experts, total_experts, res.c_str());
         start_plan_line_ = spb;
         std::fprintf(stderr, "%s\n", start_plan_line_.c_str());
     }
@@ -1108,6 +1150,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         mtp_.h_tmp = (float*) dev_alloc(glast, (size_t) E * sizeof(float));
         size_t fb = 0, tb = 0;
         CK(cudaMemGetInfo(&fb, &tb));
+        const size_t reserve_b = reserve_bytes_of((int) gpus_.size() - 1);
         const size_t eff_fb = fb > reserve_b ? fb - reserve_b : 0u;
         const double mtp_headroom = 0.75 * (double) (1ULL << 30);
         const double mtp_budget = std::max(0.0, (double) eff_fb - mtp_headroom);
@@ -1222,7 +1265,15 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
 
     const uint64_t avail_ram = hy4::ram_available();
     const uint64_t total_ram = hy4::ram_total();
-    const uint64_t ram_spare = 8ULL << 30;
+    uint64_t ram_spare = 8ULL << 30;   // RAM left to the OS; MAYA_LING_RAM_HEADROOM_GB (GiB) overrides it
+    bool ram_spare_set = false;
+    if (const char* hs = std::getenv("MAYA_LING_RAM_HEADROOM_GB")) {
+        const double hg = std::atof(hs);
+        if (hg >= 0.0) {
+            ram_spare = (uint64_t) (hg * (double) (1ULL << 30));
+            ram_spare_set = true;
+        }
+    }
     uint64_t ram_budget_bytes = (avail_ram > ram_spare) ? (avail_ram - ram_spare) : 0ULL;
     if (o_.ram_cap_gib >= 0.0) {
         const uint64_t cap_b = (uint64_t) (o_.ram_cap_gib * (double) (1ULL << 30));
@@ -1314,8 +1365,11 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     const double est_vram_frac =
         total_experts > 0 ? (double) total_vram_experts / (double) total_experts : 1.0;
     const uint64_t ram_headroom = std::max<uint64_t>(8ULL << 30, total_ram / 10);
+    // (the host tier is already allocated: pinning it takes no more RAM - with MAYA_LING_RAM_HEADROOM_GB set, the
+    //  whole tier may be pinned so --offload mix/gpu and auto's calibration can use it instead of the CPU lane only)
     const uint64_t host_pin_cap =
-        (avail_ram > ram_headroom)
+        ram_spare_set ? (avail_ram > ram_spare ? avail_ram - ram_spare : 0ULL)
+        : (avail_ram > ram_headroom)
             ? std::min<uint64_t>(avail_ram - ram_headroom, (uint64_t) (0.75 * (double) avail_ram))
             : 0ULL;
     const bool mode_uses_pin = !any_ssd && (o_.offload == OffloadMode::kGpu || o_.offload == OffloadMode::kMix ||
@@ -1604,6 +1658,7 @@ Model::~Model() {
         set_dev(gp.dev);
         cudaStreamSynchronize(gp.s);
         cudaStreamSynchronize(gp.s_copy);
+        if (gp.s_xfer != nullptr) cudaStreamSynchronize(gp.s_xfer);
         if (gp.graph_exec != nullptr) cudaGraphExecDestroy(gp.graph_exec);
         if (gp.graph != nullptr) cudaGraphDestroy(gp.graph);
         for (int wi = 0; wi < kMaxWin; ++wi) {
@@ -1649,6 +1704,7 @@ Model::~Model() {
         if (gp.ev_norm != nullptr) cudaEventDestroy(gp.ev_norm);
         if (gp.ev_sh != nullptr) cudaEventDestroy(gp.ev_sh);
         if (gp.blas != nullptr) cublasDestroy(gp.blas);
+        if (gp.s_xfer != nullptr) cudaStreamDestroy(gp.s_xfer);
         if (gp.s_d2h != nullptr) cudaStreamDestroy(gp.s_d2h);
         if (gp.s_copy != nullptr) cudaStreamDestroy(gp.s_copy);
         if (gp.s != nullptr) cudaStreamDestroy(gp.s);
@@ -1874,8 +1930,9 @@ void Model::check_route_and_fault(const char* stage) {
         set_dev(gp.dev);
         const cudaError_t le = cudaGetLastError();
         if (le != cudaSuccess) {
+            const char* lk = last_kernel_.load(std::memory_order_relaxed);
             throw GpuFaultError(std::string("CUDA fault in ") + stage + " (last kernel: " +
-                                (last_kernel_.empty() ? stage : last_kernel_) + "): " + cudaGetErrorString(le));
+                                ((lk == nullptr || lk[0] == '\0') ? stage : lk) + "): " + cudaGetErrorString(le));
         }
         CK(cudaMemcpyAsync(gp.h_route_err, gp.d_route_err, sizeof(int), cudaMemcpyDeviceToHost, gp.s));
         CK(cudaStreamSynchronize(gp.s));
@@ -1891,7 +1948,7 @@ void Model::check_route_and_fault(const char* stage) {
 bool Model::read_expert_blob(const Layer& l, int e, uint8_t* dst) const {
     if (l.host_blobs != nullptr) {
         std::memcpy(dst, l.host_blobs + (size_t) e * l.blob, l.blob);
-        ++ram_fetch_picks_;
+        ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
     const size_t nr = ssd_readers_.size();
@@ -1900,7 +1957,7 @@ bool Model::read_expert_blob(const Layer& l, int e, uint8_t* dst) const {
         ssd_readers_[(size_t) l.gate_file]->read_span(l.gate_file_off + (uint64_t) e * l.eg_stride, l.eg_stride, dst + l.tr[0]) &&
         ssd_readers_[(size_t) l.up_file]->read_span(l.up_file_off + (uint64_t) e * l.eu_stride, l.eu_stride, dst + l.tr[1]) &&
         ssd_readers_[(size_t) l.down_file]->read_span(l.down_file_off + (uint64_t) e * l.ed_stride, l.ed_stride, dst + l.tr[2]);
-    if (ok) ++ssd_fetch_picks_;
+    if (ok) ssd_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
     return ok;
 }
 
@@ -1914,7 +1971,7 @@ void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries,
     const auto t0 = std::chrono::steady_clock::now();
     const int E = c_.n_embd, FE = c_.n_ff_exp;
     if (l.host_blobs != nullptr) {
-        ram_fetch_picks_ += (unsigned long long) entries.size();
+        ram_fetch_picks_.fetch_add((unsigned long long) entries.size(), std::memory_order_relaxed);
         if (o_.lane_parity && par::supported(l.etg) && par::supported(l.etd)) {
             thread_local std::vector<const uint8_t*> gp_v, up_v, dp_v;
             gp_v.resize((size_t) c_.n_expert);
@@ -2245,7 +2302,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, 1, gp.rlog,
                        (size_t) c.n_expert, 1.0f, s);
 
-    last_kernel_ = "router_grouped";
+    last_kernel_.store("router_grouped", std::memory_order_relaxed);
     k::router_grouped(gp.rlog, l.rb_dev, 1, c.n_expert, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, gp.d_ids,
                       gp.d_w, s, gp.d_route_err);
     if (seam) dump_seam_i32(gp, "ffn_moe_topk-" + std::to_string(il), gp.d_ids, (size_t) NU);
@@ -2879,7 +2936,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
             hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, NE, cur_t, (size_t) E, T, pf_rlog, (size_t) NE,
                            1.0f, s);
         }
-        last_kernel_ = "router_grouped_prefill";
+        last_kernel_.store("router_grouped_prefill", std::memory_order_relaxed);
         k::router_grouped(pf_rlog, l.rb_dev, T, NE, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, ids_t, w_t, s, gp.d_route_err);
     }
 
@@ -3097,7 +3154,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                 uint8_t* dst = g.h_pf_stage[buf] + (size_t) b * l.blob;
                 if (l.host_blobs != nullptr) {
                     std::memcpy(dst, l.host_blobs + (size_t) e * l.blob, l.blob);
-                    ++ram_fetch_picks_;
+                    ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     if (!read_expert_blob(l, e, dst)) rd_ok.store(false);
                 }
@@ -3435,9 +3492,10 @@ void Model::kv_reuse_begin(int pos0, int n) {
     if (off) return;
     const Config& c = c_;
     const int E = c.n_embd;
-    const size_t reserve_b = o_.reserve_gb > 0.0 ? (size_t) (o_.reserve_gb * (double) (1ULL << 30)) : 0u;
     for (int gi = 0; gi < (int) gpus_.size(); ++gi) {
         Gpu& gp = gpus_[(size_t) gi];
+        const double res_gb = o_.reserve_of((size_t) gi);
+        const size_t reserve_b = res_gb > 0.0 ? (size_t) (res_gb * (double) (1ULL << 30)) : 0u;
         int n_mla = 0;
         for (int il = gp.l0; il < gp.l1; ++il)
             if (!layers_[(size_t) il].kda) ++n_mla;
@@ -3876,8 +3934,8 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                                 CK(cudaMemcpyAsync(gp.h_xfer, sp + bo, nb, cudaMemcpyDeviceToHost, gp.s));
                                 CK(cudaStreamSynchronize(gp.s));
                                 set_dev(gn.dev);
-                                CK(cudaMemcpyAsync(dp + bo, gp.h_xfer, nb, cudaMemcpyHostToDevice, gn.s_copy));
-                                CK(cudaStreamSynchronize(gn.s_copy));
+                                CK(cudaMemcpyAsync(dp + bo, gp.h_xfer, nb, cudaMemcpyHostToDevice, gn.s_xfer));
+                                CK(cudaStreamSynchronize(gn.s_xfer));
                             }
                         }
                         {
@@ -4209,7 +4267,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
         hy::gemv_f32w((const float*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, W, gp.rlog, (size_t) c.n_expert, 1.0f, s);
     else
         hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, W, gp.rlog, (size_t) c.n_expert, 1.0f, s);
-    last_kernel_ = "router_grouped_win";
+    last_kernel_.store("router_grouped_win", std::memory_order_relaxed);
     k::router_grouped(gp.rlog, l.rb_dev, W, c.n_expert, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, gp.d_ids, gp.d_w, s, gp.d_route_err);
 
     hy::dup_rows_q8(gp.xq, gp.xd, W, E, gp.x2q, gp.x2d, s);
@@ -4686,10 +4744,10 @@ TierStats Model::stats() const {
         st.cpu_lane += gp.h_stats[4];
         st.admitted += gp.h_stats[5];
     }
-    if (st.cpu_lane == 0) st.cpu_lane = cpu_lane_picks_;
-    st.admitted += cpu_admitted_;
-    st.ram_fetch = ram_fetch_picks_ + st.copied;
-    st.ssd_fetch = ssd_fetch_picks_;
+    if (st.cpu_lane == 0) st.cpu_lane = cpu_lane_picks_.load(std::memory_order_relaxed);
+    st.admitted += cpu_admitted_.load(std::memory_order_relaxed);
+    st.ram_fetch = ram_fetch_picks_.load(std::memory_order_relaxed) + st.copied;
+    st.ssd_fetch = ssd_fetch_picks_.load(std::memory_order_relaxed);
     st.graph_captures = graph_captures_;
     st.launches_per_tok = launches_per_tok_;
     return st;
