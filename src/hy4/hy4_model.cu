@@ -2824,6 +2824,7 @@ struct Model::Impl {
 #endif
     }();
     const bool ix_check = std::getenv("HY4_IX_CHECK") != nullptr;
+    bool ix_parallel = false;
     std::atomic<long long> ix_chk[4] = {};   // (tokens, tokens with another pick, picks, other picks)
     // Tensor parallel, the prompt path: every member scored and picked every token of a chunk for its own heads - the
     // same work N times.  With ix_split member m scores and picks its share of the chunk's sub-batches alone, the
@@ -7118,6 +7119,12 @@ struct Model::Impl {
                 info.push_back(buf + kept);
             }
         }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        ix_parallel = env_tri("HY4_IX_PARALLEL") == 1 && !ix_check && G.size() == 1 && tp <= 1 &&
+                      g.ix_kpool == 4 && g.ix_top_k == 2048;
+        if (ix_parallel)
+            info.push_back("INFO HY4_IX_PARALLEL: parallel attention selection on single-GPU decode");
+#endif
         if (n_partial == 0 && !o.profile_out.empty()) CK(cudaMallocHost(&sh[0].h_ids, sizeof(int) * Tc * 16));
         if (n_partial > 0) {
             lane = std::make_unique<Lane>(o.cpu_threads);
@@ -9882,8 +9889,13 @@ struct Model::Impl {
                 if (!by_gemm && !by_wmma)
                     k::ix_score(gp.iq + (size_t) t0 * IH * D, gp.wt + (size_t) t0 * IH, ts, IH, D, l.pooled,
                                 gp.pos + t0, KP, n_pool, gp.score, npool_ld, si, kv_8bit(), ix_check ? 0 : top);
+                // gp.score has kSub rows. A single GPU's decode uses only the first ts rows,
+                // leaving another ts disjoint rows for the indexer's temporary masks.
+                unsigned* work = nullptr;
+                if (ix_parallel && T <= W && 2 * ts <= kSub)
+                    work = reinterpret_cast<unsigned*>(gp.score + (size_t) ts * npool_ld);
                 k::ix_select(gp.score, npool_ld, ts, gp.pos + t0, KP, top, gp.keys + (size_t) t0 * maxk, maxk,
-                             gp.knk + t0, si);
+                             gp.knk + t0, si, work, n_pool);
             };
             // (NVIDIA, the prompt path: the sub-batches [fl_a, fl_b) waiting for one attn_flash launch - attend; a
             //  sub-batch's 64 tokens are 64 blocks, too few for the GPU)

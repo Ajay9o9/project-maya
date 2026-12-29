@@ -460,6 +460,97 @@ void test_router() {
     cudaFree(dw);
 }
 
+// Long rows, short rows, signed zeros and ties that span block boundaries.
+// Check every output position, its order and the unused part of each row.
+void test_ix_selection() {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    constexpr int groups[] = {0, 511, 512, 4096, 4097, 8192, 16384, 32768,
+                              65531, 65535, 65536, 65536, 65536, 65536, 131071, 262143};
+    constexpr int T = sizeof(groups) / sizeof(*groups), ld = 262145, top = 511, stride = 2052;
+    std::mt19937 gen(718);
+    std::vector<float> scores((size_t) T * ld);
+    std::vector<int> pos(T), want(T * stride, -1), counts(T);
+    for (int t = 0; t < T; ++t) {
+        const int n = groups[t], picks = std::min(n, top);
+        pos[t] = 4 * n + t % 4;
+        float* row = scores.data() + (size_t) t * ld;
+        for (int i = 0; i < n; ++i) {
+            row[i] = (int) (gen() % 200001) - 100000.0f;
+            if (t == 6) row[i] = (float) (i % 29);
+            if (t == 10) row[i] = i % 2 ? 0.0f : -0.0f;
+            if (t == 11) row[i] = 1.0f;
+            if (t == 12) row[i] = -1.0f;
+            if (t == 13) {
+                uint32_t bits = gen();
+                std::memcpy(row + i, &bits, sizeof(bits));
+            }
+        }
+        // An unrepresentative sample with too few hits must retain the full row.
+        if (t == 12) {
+            for (int i = 0; i < 64; ++i) row[(n * (1 + (i & ~1))) / 2048 + (i & 1)] = 100.0f;
+        }
+        auto key = [&](int i) {
+            uint32_t u;
+            std::memcpy(&u, row + i, sizeof(u));
+            return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+        };
+        std::vector<int> ids(n);
+        std::iota(ids.begin(), ids.end(), 0);
+        std::partial_sort(ids.begin(), ids.begin() + picks, ids.end(), [&](int i, int j) {
+            return key(i) == key(j) ? i < j : key(i) > key(j);
+        });
+        std::sort(ids.begin(), ids.begin() + picks);
+        int* out = want.data() + t * stride;
+        for (int i = 0; i < picks; ++i)
+            for (int j = 0; j < 4; ++j) *out++ = 4 * ids[i] + j;
+        for (int i = 4 * n; i <= pos[t]; ++i) *out++ = i;
+        counts[t] = 4 * picks + t % 4 + 1;
+    }
+
+    // The model reserves 64 score rows. Simulate disjoint score and scratch
+    // regions within the same allocation, also under stream capture.
+    float* all = nullptr;
+    CHECK(cudaMalloc(&all, 2 * scores.size() * sizeof(float)) == cudaSuccess);
+    CHECK(cudaMemcpy(all, scores.data(), scores.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+    unsigned* work = reinterpret_cast<unsigned*>(all + scores.size());
+    int *dp = dev(pos), *out = dev(std::vector<int>(T * stride)), *nk = dev(std::vector<int>(T));
+    cudaStream_t stream;
+    CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess);
+    for (int run = 0; run < 4; ++run) {
+        CHECK(cudaMemsetAsync(out, 0xff, want.size() * sizeof(int), stream) == cudaSuccess);
+        CHECK(cudaMemsetAsync(nk, 0xff, T * sizeof(int), stream) == cudaSuccess);
+        if (run == 2) CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+        // Last pass uses the one-kernel variant for rows with at most 8,192 groups.
+        const int rows = run == 3 ? 6 : T;
+        hy4::k::ix_select(all, ld, rows, dp, 4, top, out, stride, nk, stream, run ? work : nullptr,
+                          run == 3 ? 8192 : -1);
+        if (run == 2) {
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            CHECK(cudaStreamEndCapture(stream, &graph) == cudaSuccess);
+            CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess);
+            CHECK(cudaGraphLaunch(exec, stream) == cudaSuccess);
+            CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
+            CHECK(cudaGraphExecDestroy(exec) == cudaSuccess);
+            CHECK(cudaGraphDestroy(graph) == cudaSuccess);
+        }
+        CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
+        auto got = host(out, want.size()), sizes = host(nk, T);
+        CHECK(std::equal(got.begin(), got.begin() + rows * stride, want.begin()));
+        CHECK(std::equal(sizes.begin(), sizes.begin() + rows, counts.begin()));
+        CHECK(std::all_of(got.begin() + rows * stride, got.end(), [](int i) { return i == -1; }));
+        CHECK(std::all_of(sizes.begin() + rows, sizes.end(), [](int i) { return i == -1; }));
+    }
+    auto after = host(all, scores.size());
+    CHECK(std::memcmp(after.data(), scores.data(), scores.size() * sizeof(float)) == 0);
+    cudaFree(all);
+    cudaFree(dp);
+    cudaFree(out);
+    cudaFree(nk);
+    cudaStreamDestroy(stream);
+#endif
+}
+
 // the indexer: pooled keys of new groups, the scores, the picks and the tail
 void test_indexer() {
     const int D = 128, KP = 4, R = 64, IH = 16, ring = 64;
@@ -1701,6 +1792,12 @@ int main(int argc, char** argv) {
         std::printf("hy4_kernels_test: no GPU, skipped\n");
         return 0;
     }
+    if (argc > 1 && std::strcmp(argv[1], "ix-select") == 0) {
+        test_ix_selection();
+        CHECK(hy4::k::errors() == 0);
+        std::printf("hy4_kernels_test ix-select: %s\n", fails ? "FAILED" : "ok");
+        return fails ? 1 : 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "lend") == 0) {   // (the lent slots alone: the ctest entries per group kernel)
         test_lend_slots();
         CHECK(hy4::k::errors() == 0);
@@ -1713,6 +1810,7 @@ int main(int argc, char** argv) {
     test_kv_streaming();
     test_router();
     test_indexer();
+    test_ix_selection();
     test_engram();
     test_row_top();
     test_dfly_expand_keys(200, 256, {180, 0, 5, 195});

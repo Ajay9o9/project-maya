@@ -59,16 +59,25 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             rtx3090.configure(self.source, self.out)
 
+    def test_parallel_index_opt_in(self):
+        cfg = rtx3090.configure(self.source, self.out)
+        self.assertNotIn("HY4_IX_PARALLEL", cfg["env"])
+        fast = rtx3090.configure(self.source, self.out, parallel_index=True)
+        self.assertEqual(fast["env"].pop("HY4_IX_PARALLEL"), "1")
+        self.assertEqual(fast, cfg)
+
     def test_windowed_cli(self):
         src = self.out.with_name("source.json")
         src.write_text(json.dumps(self.source))
-        cmd = [sys.executable, rtx3090.__file__, str(src), str(self.out), "--placement", "windowed", "--adaptive"]
+        cmd = [sys.executable, rtx3090.__file__, str(src), str(self.out), "--placement", "windowed", "--adaptive",
+               "--parallel-index"]
         conflict = subprocess.run(cmd + ["--seed", str(rtx3090.SEED)], capture_output=True)
         self.assertNotEqual(conflict.returncode, 0)
         self.assertFalse(self.out.exists())
         subprocess.run(cmd, check=True)
         env = json.loads(self.out.read_text())["env"]
         self.assertEqual(Path(env["HY4_HOT_SEED"]), rtx3090.WINDOWED)
+        self.assertEqual(env["HY4_IX_PARALLEL"], "1")
         self.assertEqual(env["HY4_LEND_ADAPT"], "1")
         self.assertEqual(hashlib.sha256(rtx3090.WINDOWED.read_bytes()).hexdigest(),
                          "88c8511576be201941ec4c1d91bc2c0186c3d8a7d7fc98d26984cb83fdc693e9")

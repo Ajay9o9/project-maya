@@ -6307,6 +6307,9 @@ __device__ __forceinline__ uint32_t ord_key(float f) {
     const uint32_t u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+#include "hy4_ix_parallel.inc"
+#endif
 // a block (1024 threads) a token: the top `top` of its nv scores (radix select on the order-preserving keys, then the
 // picks in index order - the ties at the threshold the lowest indices), their kpool positions each, then the tail
 __global__ void __launch_bounds__(1024) ix_select_kernel(const float* __restrict__ score, size_t ld,
@@ -8329,7 +8332,25 @@ void ix_reduce(const float* S, size_t ldS, const float* wt, int T, int heads, co
     check("ix_reduce");
 }
 void ix_select(const float* score, size_t ld, int T, const int* pos, int kpool, int top, int* keys, int ldk, int* nk,
-               cudaStream_t s) {
+               cudaStream_t s, unsigned* decode_work, int n_pool) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if (decode_work && T >= 1 && T <= kMaxWin && kpool == 4 && top == ix_parallel::top &&
+        ldk >= (top + 1) * 4 && ld > (size_t) top) {
+        // At small sizes the full row needs less time than two more launches.
+        if (n_pool < 0 || n_pool >= 12288) {
+            ix_parallel::suggest<<<T, ix_parallel::threads, 0, s>>>(score, ld, pos, decode_work);
+            ix_parallel::mark<<<dim3(32, T), 256, 0, s>>>(score, ld, pos, decode_work);
+        } else {
+            decode_work = nullptr;
+        }
+        ix_parallel::select_rows<<<T, ix_parallel::threads, 0, s>>>(score, ld, pos, keys, ldk, nk, decode_work);
+        check("ix_select_parallel");
+        return;
+    }
+#else
+    (void) decode_work;
+    (void) n_pool;
+#endif
     ix_select_kernel<<<T, 1024, 0, s>>>(score, ld, pos, kpool, top, keys, ldk, nk);
     check("ix_select");
 }

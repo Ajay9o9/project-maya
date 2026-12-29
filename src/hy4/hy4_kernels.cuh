@@ -300,8 +300,10 @@ void ix_reduce(const float* S, size_t ldS, const float* wt, int T, int heads, co
                float* score, size_t ld, cudaStream_t s);
 /// The attention keys of each token: the top min(nv, top) of its scores' pools (their kpool positions each), then its
 /// own group's positions up to itself -> keys[t][0 .. nk[t]), ldk apart
+/// Optional CUDA decode scratch holds T * ld unsigned words, disjoint from all input and output rows.
+/// n_pool is an upper bound on the number of complete groups, or -1 for a dynamic graph.
 void ix_select(const float* score, size_t ld, int T, const int* pos, int kpool, int top, int* keys, int ldk, int* nk,
-               cudaStream_t s);
+               cudaStream_t s, unsigned* decode_work = nullptr, int n_pool = -1);
 /// Fill out[t] = pos[t] + 1 for t < T (used when ix_all selects all contiguous [0..pos[t]] without ix_select).
 void pos_plus1(const int* pos, int T, int* out, cudaStream_t s);
 /// Tensor parallel's exchange of those picks: ix_pack writes the min(nv, top) picked pools of T tokens as 16-bit
