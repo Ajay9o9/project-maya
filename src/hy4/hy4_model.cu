@@ -1518,6 +1518,7 @@ struct Model::Impl {
     // tens of MB on an 8 GB card at its smallest context, not the room).  HY4_VISION_LEND=0: nothing lent - the whole
     // room kept free between pictures and allocated for each, as before.
     bool vis_lend_on = true;
+    bool vis_cpu = false;
     double vis_lend = 0;                 // (the plan's: the head GPU's scratch at least this large)
     double vis_keep = 0;                 // (the plan's: bytes of the main GPU a picture's room costs - 0 where lent)
     bool vis_lent = false;               // (the load's: the head GPU's scratch holds the largest picture's room)
@@ -6238,6 +6239,11 @@ struct Model::Impl {
     // finds the scratch the same whatever the picture was.  Else (HY4_VISION_LEND=0)
     // the encode allocates the room from the VRAM the plan kept free and frees it.
     bool vis_encode(const uint8_t* rgb, int width, int height, std::vector<float>& rows, std::string& err) {
+        if (vis_cpu) {
+            if (!vis->encode(rgb, width, height, rows, err)) return false;
+            ++vis_own_n;
+            return true;
+        }
         Gpu& hg = G[(size_t) head_gpu];
         uint8_t* room = nullptr;
         size_t cap = 0;
@@ -6364,11 +6370,12 @@ struct Model::Impl {
                   " + " + std::to_string(g.rope) + " values (the quantized rows take 512 + 64)";
             return false;
         }
-        // the vision tower's geometry (its room is planned on the main GPU; it loads after the model)
+        // the vision tower's geometry (device encodes use room on the main GPU)
         if (o.vision && Vision::in_pack(pk)) {
+            vis_cpu = Vision::cpu_requested();
             std::string verr;
             if (Vision::geometry(pk, vgeo, verr)) {
-                vis_room = (double) Vision::room_for(vgeo);
+                vis_room = vis_cpu ? 0 : (double) Vision::room_for(vgeo);
                 // an image token's position has no n-gram (Engram's reference masks it, and a later token's history
                 // pads it): its id maps to none
                 if (pk.eg.modules > 0 && vgeo.image_token < pk.eg.vocab) {
@@ -6376,7 +6383,7 @@ struct Model::Impl {
                     vis_tok_map = pk.eg.token_map[(size_t) vis_tok];
                     pk.eg.token_map[(size_t) vis_tok] = -1;
                 }
-            } else if (!o.vision_auto) {
+            } else if (vis_cpu || !o.vision_auto) {
                 err = verr;
                 return false;
             } else {
@@ -7337,8 +7344,8 @@ struct Model::Impl {
             vis = std::make_unique<Vision>();
             std::string verr;
             const int vdev = G[(size_t) head_gpu].dev;
-            if (!vis->load(pk, vdev, verr)) {
-                if (!o.vision_auto) {
+            if (!vis->load(pk, vdev, verr, vis_cpu)) {
+                if (vis_cpu || !o.vision_auto) {
                     err = verr;
                     return false;
                 }
@@ -7346,6 +7353,9 @@ struct Model::Impl {
                                ") - text only");
                 vis.reset();
                 cudaGetLastError();
+            } else if (vis_cpu) {
+                info.push_back("INFO vision tower: CPU encoding, " + std::to_string(vis->host_bytes() / 1048576) +
+                               " MiB of host weights, no VRAM needed for the tower");
             } else {
                 // (where the room comes from: the head GPU's scratch as it was allocated, else the room kept free)
                 const Gpu& vg = G[(size_t) head_gpu];
@@ -20931,7 +20941,7 @@ bool Model::load(const Options& o, std::string& err) {
         if (ok && m->n_bad_drafts > bad0)
             m->info.push_back("NOTE the warm-up's draft had no top token (its logits not finite): drafts stop at such a step");
     }
-    if (ok && m->vis) {   // (the tower's kernels and cuBLAS's start, and its weights read once: a small grey picture)
+    if (ok && m->vis && !m->vis_cpu) {   // (the tower's kernels and cuBLAS's start, and its weights read once: a small grey picture)
         const int f = m->vgeo.factor() * 2;
         std::vector<uint8_t> px((size_t) f * f * 3, 128);
         std::vector<float> rows;
@@ -20951,7 +20961,7 @@ bool Model::load(const Options& o, std::string& err) {
     const double t1 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     char buf[160];
     std::snprintf(buf, sizeof buf, "INFO warmed up in %.1f s (a prompt chunk, a token window, a draft%s)", t1 - t0,
-                  m->vis ? ", a picture" : "");
+                  m->vis && !m->vis_cpu ? ", a picture" : "");
     m->info.push_back(buf);
     // (HY4_LEND: its lending starts after the warm-up and the measuring - their forwards on the load's carve)
     if (!(measure() && measure_pc() && m->lend_init(err) && m->snap_setup(err) &&
@@ -21767,7 +21777,9 @@ bool Model::save_profile(std::string& err) const {
 }
 int Model::eos() const { return m->g.eos; }
 const VisionGeo* Model::vision() const { return m->vis ? &m->vgeo : nullptr; }
-const char* Model::vision_room() const { return !m->vis ? nullptr : m->vis_lent ? "chunk" : "free"; }
+const char* Model::vision_room() const {
+    return !m->vis ? nullptr : m->vis_cpu ? "cpu" : m->vis_lent ? "chunk" : "free";
+}
 size_t Model::vision_room_bytes() const { return m->vis ? (size_t) m->vis_room : 0; }
 void Model::vision_reads(long long& lent, long long& own) const {
     lent = m->vis_lent_n;

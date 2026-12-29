@@ -439,7 +439,11 @@ if(MAYA_ENABLE_SYCL)
   # (MAYA_HY4_SYCL_TARGETS, e.g. "intel_gpu_bmg_g21" or "spir64,intel_gpu_bmg_g21": maya-hy4's kernels compiled ahead
   #  of time for those Arc chips too - no driver JIT compile at first answer; empty: SPIR-V only, JIT at run time)
   set(MAYA_HY4_SYCL_TARGETS "" CACHE STRING "Intel GPUs, maya-hy4: -fsycl-targets (empty = spir64, JIT)")
-  add_executable(maya-hy4 EXCLUDE_FROM_ALL ${_hy4_sycl_gpu} $<TARGET_OBJECTS:hy4_sycl_cpu>)
+  # Keep the host-only picture encoder out of the GPU source pass and the experts test.
+  add_library(hy4_sycl_vision_cpu OBJECT EXCLUDE_FROM_ALL src/hy4/hy4_vision_cpu.cpp)
+  set_target_properties(hy4_sycl_vision_cpu PROPERTIES CXX_STANDARD 20)
+  add_executable(maya-hy4 EXCLUDE_FROM_ALL ${_hy4_sycl_gpu} $<TARGET_OBJECTS:hy4_sycl_cpu>
+                 $<TARGET_OBJECTS:hy4_sycl_vision_cpu>)
   # (the copy's headers and the Intel headers first; include/maya/sycl_compat/hy4/maya_hy4_sycl.h in front of every
   #  source: the GLM engine's Intel header and what maya-hy4 needs beyond it)
   target_include_directories(maya-hy4 BEFORE PRIVATE include/maya/sycl_compat/hy4 include/maya/sycl_compat/glm
@@ -934,6 +938,11 @@ if(MAYA_BUILD_TESTS)
   find_package(Threads REQUIRED)
   target_link_libraries(hy4_tp_summer_test PRIVATE Threads::Threads)
   add_test(NAME hy4_tp_summer_test COMMAND hy4_tp_summer_test)
+  # Host-only picture encoder, including attention, merging, projection and row placement.
+  add_executable(hy4_vision_cpu_test tests/hy4_vision_cpu_test.cpp src/hy4/hy4_vision_cpu.cpp src/hy4/hy4_tp.cpp)
+  target_compile_definitions(hy4_vision_cpu_test PRIVATE HY4_TP_HOST_ONLY)
+  target_link_libraries(hy4_vision_cpu_test PRIVATE Threads::Threads)
+  add_test(NAME hy4_vision_cpu_test COMMAND hy4_vision_cpu_test)
   # maya-hy4's TP scratch must fit each member's and helper's widest routed expert (no GPU)
   add_executable(hy4_tp_sffe_test tests/hy4_tp_sffe_test.cpp)
   add_test(NAME hy4_tp_sffe_test COMMAND hy4_tp_sffe_test)
@@ -2004,7 +2013,8 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     # Tencent's Hy4-flash (a GGUF set, tools/hy4/pack_gguf.py): its own engine (src/hy4) on maya-ds4's ggml block-type
     # kernels (src/ds4/ds4_iq) and maya-mm3's OS helpers; NVIDIA, and AMD on Linux
     if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
-      add_executable(maya-hy4 src/hy4/hy4_main.cpp src/hy4/hy4_model.cu src/hy4/hy4_vision.cu src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp src/hy4/hy4_tp.cpp
+      add_executable(maya-hy4 src/hy4/hy4_main.cpp src/hy4/hy4_model.cu src/hy4/hy4_vision.cu src/hy4/hy4_vision_cpu.cpp
+                     src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp src/hy4/hy4_tp.cpp
                               src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_lt.cu
                               src/platform/memory.cpp)   # (--pin-experts/--pin-engram: the engines' lock_resident)
       if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (the prompt path's FP16 GEMMs on AMD: ds4_lt.cu, measured)

@@ -16,7 +16,7 @@ WINDOWED = CALIBRATED.with_name("hy41-maya-m-windowed.bin")
 
 def configure(source, output, *, ranked=True, seed=None, lend=False, adaptive=False,
               cpu_pipeline=False, warm_cache=False, overlap_engram=False, direct_load=False,
-              engram_threads=None, host_stage_slots=None, scale_index=False):
+              engram_threads=None, host_stage_slots=None, scale_index=False, vision_cpu=False):
     cfg = copy.deepcopy(source)
     args = cfg["args"]
     if (cfg.get("installer", {}).get("hy4_quant") != "41-maya-m"
@@ -37,6 +37,13 @@ def configure(source, output, *, ranked=True, seed=None, lend=False, adaptive=Fa
             args.extend([key, value])
     env = cfg["env"] = dict(cfg.get("env") or {})
     env.update(HY4_HOT="0", HY4_STREAM_NT="1", HY4_ATTN_SUB="128", HY4_Q4X="0", MAYA_VRAM_LATE_MB="448")
+    if vision_cpu:
+        if "--vision" in args:
+            if args[args.index("--vision") + 1] != "on":
+                raise ValueError("Remove --vision off before selecting CPU vision")
+        else:
+            args.extend(["--vision", "on"])
+        env["HY4_VISION_CPU"] = "1"
     if lend or adaptive:
         if not ranked or int(env.get("HY4_PSTREAM", "0")):
             raise ValueError("Lending requires ranked placement without pinned streaming")
@@ -107,6 +114,8 @@ def main():
     parser.add_argument("--lend", action="store_true", help="Reuse prompt-only GPU buffers during decode")
     parser.add_argument("--adaptive", action="store_true",
                         help="Lend spare KV and prompt buffers and refresh temporary slots during decode")
+    parser.add_argument("--vision-cpu", action="store_true",
+                        help="Encode pictures on the CPU and skip the GPU vision warm-up")
     parser.add_argument("--cpu-pipeline", action="store_true",
                         help="Schedule CPU expert projections in one queue during decode on a single NUMA node")
     parser.add_argument("--warm-cache", action="store_true",
@@ -132,7 +141,7 @@ def main():
                         cpu_pipeline=args.cpu_pipeline, warm_cache=args.warm_cache,
                         overlap_engram=args.overlap_engram, direct_load=args.direct_load,
                         engram_threads=args.engram_threads, host_stage_slots=args.host_stage_slots,
-                        scale_index=args.scale_index)
+                        scale_index=args.scale_index, vision_cpu=args.vision_cpu)
         with args.output.open("x", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
             f.write("\n")

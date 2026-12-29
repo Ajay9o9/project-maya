@@ -10092,8 +10092,12 @@ def main() -> int:
             vision = hy4_vision.Vision(hy4_vision.Geometry.from_info(engine.info),
                                        picture_dir("maya-hy4-pictures-"), Vision.load)
             # (where a picture's room comes from - the engine's `vision_room`: "chunk" = lent by its prompt buffers)
-            where = (f"; no VRAM kept for pictures (~{engine.info.get('vision_room_mib')} MiB while one is read, lent "
-                     "by the prompt buffers)" if engine.info.get("vision_room") == "chunk" else "")
+            where = ""
+            if engine.info.get("vision_room") == "chunk":
+                where = (f"; no VRAM kept for pictures (~{engine.info.get('vision_room_mib')} MiB while one is read, "
+                         "lent by the prompt buffers)")
+            elif engine.info.get("vision_room") == "cpu":
+                where = " (CPU encoding, no VRAM for the tower)"
             print(f"[maya] images: the model's vision tower runs in the engine, up to {vision.g.max_pixels} pixels "
                   f"({vision.g.max_tokens} tokens for a square one) a picture{where}", flush=True)
         elif vision is None and not vcfg and engine.info.get("vision") == "mm3":

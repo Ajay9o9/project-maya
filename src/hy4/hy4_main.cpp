@@ -2559,7 +2559,7 @@ int encode_alone(const hy4::Options& o, const std::string& rgb_path, const std::
     }
     const int dev = o.gpus.empty() ? 0 : o.gpus[0];
     hy4::Vision v;
-    if (!v.load(pk, dev, err)) {
+    if (!v.load(pk, dev, err, hy4::Vision::cpu_requested())) {
         std::fprintf(stderr, "maya-hy4: %s\n", err.c_str());
         return 1;
     }
@@ -2570,9 +2570,14 @@ int encode_alone(const hy4::Options& o, const std::string& rgb_path, const std::
             std::fprintf(stderr, "maya-hy4: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "vision: %d x %d pixels -> %zu rows in %.0f ms (%zu MB of CUDA%d during it; the largest "
-                     "picture's room %zu MB)\n", w, h, rows.size() / (size_t) v.geo().out_dim, 1e3 * (now() - t0),
-                     v.last_bytes() >> 20, dev, v.room_bytes() >> 20);
+        const size_t n = rows.size() / (size_t) v.geo().out_dim;
+        const double ms = 1e3 * (now() - t0);
+        if (v.device() < 0) {
+            std::fprintf(stderr, "vision: %d x %d pixels -> %zu rows in %.0f ms on CPU\n", w, h, n, ms);
+        } else {
+            std::fprintf(stderr, "vision: %d x %d pixels -> %zu rows in %.0f ms (%zu MB of CUDA%d during it; the "
+                         "largest picture's room %zu MB)\n", w, h, n, ms, v.last_bytes() >> 20, dev, v.room_bytes() >> 20);
+        }
     }
     std::ofstream of(out, std::ios::binary);
     if (!of.write((const char*) rows.data(), (std::streamsize) (rows.size() * 4))) {

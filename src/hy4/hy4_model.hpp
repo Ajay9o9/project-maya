@@ -276,9 +276,9 @@ public:
         std::vector<float> rows;
     };
     const VisionGeo* vision() const;
-    /// Where a picture's room comes from: "chunk" - lent by the head GPU's prompt buffers (idle while a picture is
-    /// read; no VRAM kept for pictures), "free" - kept free between pictures (HY4_VISION_LEND=0);
-    /// nullptr: no tower.  Its bytes for the largest picture this start reads; the pictures read so far each way.
+    /// "chunk" borrows the head GPU's prompt buffers. "free" uses a separate GPU allocation.
+    /// "cpu" uses host memory only (zero GPU bytes). No tower returns nullptr.
+    /// The read counters distinguish borrowed scratch from a separate allocation on either device.
     const char* vision_room() const;
     size_t vision_room_bytes() const;
     void vision_reads(long long& lent, long long& own) const;

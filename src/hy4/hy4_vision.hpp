@@ -7,7 +7,7 @@
 // patches through a strided 2 x 2 convolution (4608), an exact GELU, a 1 x 1 convolution to the model's 3072, and the
 // learned newline row after each row of blocks.  As the reference's clip graph (hy_v4_flash): a picture of h x w
 // pixels gives (h / 32) * (w / 32 + 1) rows, every one an image token's.  Weights BF16 (the file's F32 convolutions are
-// BF16 values), activations F32 with BF16 at the GEMMs' inputs, attention in F32 (TF32 products).
+// BF16 values), activations F32 with BF16 at the GEMMs' inputs, attention in F32 (TF32 products on supported GPUs).
 #pragma once
 
 #include <cstddef>
@@ -49,7 +49,9 @@ public:
     // its weights in host memory (the BF16 matrices where `pk` maps them: it must outlive the tower), pictures encoded
     // on device `dev` - nothing of the tower stays in its memory between pictures: an encode takes the room it needs
     // (room_for() at most), copies the weights in a layer at a time and gives the room back
-    bool load(const Pack& pk, int dev, std::string& err);
+    static bool cpu_requested();
+    // With cpu=true the tower uses host memory and CPU arithmetic throughout. No CUDA context is required.
+    bool load(const Pack& pk, int dev, std::string& err, bool cpu = false);
     const VisionGeo& geo() const;
     // the device memory an encode of a picture of these sides takes (0: sides the tower does not read)
     size_t room_of(int width, int height) const;
@@ -59,10 +61,10 @@ public:
     bool encode(const uint8_t* rgb, int width, int height, std::vector<float>& rows, std::string& err,
                 uint8_t* room = nullptr, size_t room_bytes = 0);
     size_t host_bytes() const;   // its weights in host memory (or the pack's mapping)
-    size_t room_bytes() const;   // room_for(geo())
+    size_t room_bytes() const;   // room_for(geo()), or zero for host execution
     size_t last_bytes() const;   // the device memory the last encode took
     bool last_lent() const;      // ... in the room it was lent (false: its own allocation)
-    int device() const;
+    int device() const;          // -1 on the CPU
 
 private:
     struct Impl;

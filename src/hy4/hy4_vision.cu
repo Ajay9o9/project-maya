@@ -1,5 +1,6 @@
 // src/hy4/hy4_vision.cu - maya-hy4: Hy4-flash's vision tower (see hy4_vision.hpp)
 #include "hy4_vision.hpp"
+#include "hy4_vision_cpu.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -291,6 +292,8 @@ int VisionGeo::tokens(int w, int h) const {
 struct Vision::Impl {
     VisionGeo g;
     int dev = -1;
+    bool cpu = false;
+    const uint16_t* projector[2] = {};
     cudaStream_t s = nullptr, cs = nullptr;   // the encode's stream, the weights' copy stream
     cublasHandle_t blas = nullptr;
     cudaEvent_t ev_up[2] = {nullptr, nullptr};     // a slot's stage copied in (its bounce buffer free again)
@@ -444,9 +447,7 @@ struct Vision::Impl {
         return true;
     }
 
-    bool load(const Pack& pk, int dev_, std::string& err) {
-        if (!Vision::geometry(pk, g, err)) return false;
-        dev = dev_;
+    bool init_device(std::string& err) {
         VK(cudaSetDevice(dev));
         bool use_blas = true;
         {
@@ -476,6 +477,13 @@ struct Vision::Impl {
             VB(cublasCreate(&blas));
             VB(cublasSetStream(blas, s));
         }
+        return true;
+    }
+
+    bool load(const Pack& pk, int dev_, std::string& err) {
+        if (!Vision::geometry(pk, g, err)) return false;
+        dev = dev_;
+        if (!cpu && !init_device(err)) return false;
         slot = slot_bytes(g);
         const int D = g.dim, F = g.ff, P = 3 * g.patch * g.patch, O = g.out_dim, M4 = g.merge * g.merge * D;
         auto pre = [&](const uint8_t* src, size_t n, size_t& off) {
@@ -566,6 +574,7 @@ struct Vision::Impl {
         for (int m = 0; m < 2; ++m) {
             const uint8_t* src = bf16_of_f32(pk, mn[m], (size_t) nn[m] * kk[m], err);
             if (!src) return false;
+            projector[m] = reinterpret_cast<const uint16_t*>(src);
             mat_n[m] = nn[m];
             mat_k[m] = kk[m];
             const size_t row = (size_t) kk[m] * 2;
@@ -579,6 +588,7 @@ struct Vision::Impl {
                 st.push_back(std::move(S));
             }
         }
+        if (cpu) return true;
         for (int b = 0; b < 2; ++b) {
             if (cudaHostAlloc((void**) &bounce[b], slot, cudaHostAllocPortable) != cudaSuccess) {
                 cudaGetLastError();
@@ -637,6 +647,31 @@ struct Vision::Impl {
         return al((D * P + 2 * D + M4 + 2 * (size_t) g.out_dim) * 4 + 6 * 256);
     }
 
+    void gather(const Stage& S, uint8_t* dst) const {
+        for (const Piece& q : S.pc) {
+            if (q.kind == kRaw || q.kind == kBf16 || (fp16 && q.kind == kF16))
+                std::memcpy(dst + q.off, q.src, q.bytes);
+            else to_16_host(q.src, q.kind, q.bytes / 2, dst + q.off, fp16);
+        }
+    }
+
+    bool encode_host(const std::vector<float>& hp, std::vector<float>& h, int gh, int gw, std::vector<float>& rows,
+                     std::string& err) {
+        auto pf = [&](size_t off) { return reinterpret_cast<const float*>(pre_h.data() + off); };
+        std::vector<uint8_t> buf(slot);
+        auto f = [&](size_t off) { return reinterpret_cast<const float*>(buf.data() + off); };
+        auto bf = [&](size_t off) { return reinterpret_cast<const uint16_t*>(buf.data() + off); };
+        auto layer = [&](int i) {
+            gather(st[(size_t) i], buf.data());
+            const LOff& l = lo[(size_t) i];
+            return vision_cpu::Layer{f(l.ln1w), f(l.ln1b), f(l.ln2w), f(l.ln2b), bf(l.wqkv), f(l.bqkv),
+                                     bf(l.wo), f(l.bo), bf(l.w1), f(l.b1), bf(l.w2), f(l.b2)};
+        };
+        const vision_cpu::Weights weights{pf(o_wpatch), pf(o_bpatch), pf(o_norm), pf(o_b0), pf(o_b2), pf(o_nl),
+                                          projector[0], projector[1], layer};
+        return vision_cpu::encode(g, weights, gh, gw, hp, h, rows, err);
+    }
+
     bool encode(const uint8_t* rgb, int w, int hgt, std::vector<float>& rows, std::string& err, uint8_t* room,
                 size_t room_b) {
         last_lent = false;
@@ -647,7 +682,7 @@ struct Vision::Impl {
                   std::to_string(g.max_pixels) + " pixels)";
             return false;
         }
-        VK(cudaSetDevice(dev));
+        if (!cpu) VK(cudaSetDevice(dev));
         const int ps = g.patch, gh = hgt / ps, gw = w / ps, N = gh * gw, D = g.dim, P = 3 * ps * ps;
         // the patches (raster order), each [channel][y][x], normalised
         std::vector<float> hp((size_t) N * P);
@@ -662,7 +697,7 @@ struct Vision::Impl {
                     }
         }
         // the position grid resampled to gh x gw (the reference's bilinear sampling: scale (out + 0.1) / grid, pixel
-        // centres, edges clamped) - the residual stream's start, the patch embedding added on the GPU
+        // centres, edges clamped) - the residual stream's start, the patch embedding added next
         std::vector<float> hpos((size_t) N * D);
         {
             const int n = g.grid;
@@ -689,6 +724,7 @@ struct Vision::Impl {
                 }
             }
         }
+        if (cpu) return encode_host(hp, hpos, gh, gw, rows, err);
         const Lay y = layout(g, (size_t) N, (size_t) (gh / g.merge), slot, pre_h.size());
         uint8_t* base = nullptr;
         last_lent = room != nullptr && y.total <= room_b;
@@ -734,11 +770,7 @@ struct Vision::Impl {
             const int b = k & 1;
             const Stage& S = st[(size_t) k];
             VK(cudaEventSynchronize(ev_up[b]));
-            for (const Piece& q : S.pc) {
-                if (q.kind == kRaw || q.kind == kBf16 || (fp16 && q.kind == kF16))
-                    std::memcpy(bounce[b] + q.off, q.src, q.bytes);
-                else to_16_host(q.src, q.kind, q.bytes / 2, bounce[b] + q.off, fp16);
-            }
+            gather(S, bounce[b]);
             VK(cudaStreamWaitEvent(cs, ev_free[b], 0));
             VK(cudaMemcpyAsync(sl[b], bounce[b], S.bytes, cudaMemcpyHostToDevice, cs));
             if (fp16) {
@@ -908,8 +940,13 @@ size_t Vision::room_for(const VisionGeo& g) {
     const size_t N = Impl::max_patches(g);
     return Impl::layout(g, N, N / ((size_t) g.merge * g.merge), Impl::slot_bytes(g), Impl::pre_bytes(g)).total;
 }
-bool Vision::load(const Pack& pk, int dev, std::string& err) {
-    if (!p->load(pk, dev, err)) return false;
+bool Vision::cpu_requested() {
+    const char* value = std::getenv("HY4_VISION_CPU");
+    return value && std::strcmp(value, "1") == 0;
+}
+bool Vision::load(const Pack& pk, int dev, std::string& err, bool cpu) {
+    p->cpu = cpu;
+    if (!p->load(pk, cpu ? -1 : dev, err)) return false;
     if (p->pre_h.size() > Impl::pre_bytes(p->g)) {
         err = "vision: the patch embedding and the projector's vectors are more than their room";
         return false;
@@ -918,17 +955,22 @@ bool Vision::load(const Pack& pk, int dev, std::string& err) {
 }
 const VisionGeo& Vision::geo() const { return p->g; }
 size_t Vision::room_of(int w, int h) const {
-    if (p->g.tokens(w, h) <= 0) return 0;
+    if (p->cpu || p->g.tokens(w, h) <= 0) return 0;
     const size_t gh = (size_t) (h / p->g.patch), gw = (size_t) (w / p->g.patch);
     return Impl::layout(p->g, gh * gw, gh / (size_t) p->g.merge, p->slot, p->pre_h.size()).total;
 }
 bool Vision::last_lent() const { return p->last_lent; }
 bool Vision::encode(const uint8_t* rgb, int w, int h, std::vector<float>& rows, std::string& err, uint8_t* room,
                     size_t room_b) {
-    return p->encode(rgb, w, h, rows, err, room, room_b);
+    try {
+        return p->encode(rgb, w, h, rows, err, room, room_b);
+    } catch (const std::bad_alloc&) {
+        err = "vision: could not allocate host memory for the picture";
+        return false;
+    }
 }
 size_t Vision::host_bytes() const { return p->host_b; }
-size_t Vision::room_bytes() const { return room_for(p->g); }
+size_t Vision::room_bytes() const { return p->cpu ? 0 : room_for(p->g); }
 size_t Vision::last_bytes() const { return p->last_b; }
 int Vision::device() const { return p->dev; }
 

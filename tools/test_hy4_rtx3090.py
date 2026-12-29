@@ -19,6 +19,18 @@ class ConfigTest(unittest.TestCase):
                            args=["--pack", "/model", "--dfly2", "--kv", "auto", "--chunk", "256"],
                            env={"HY4_HOT": "0", "CUSTOM": "ok"})
 
+    def test_cpu_vision(self):
+        cfg = rtx3090.configure(self.source, self.out, vision_cpu=True)
+        self.assertEqual(cfg["env"]["HY4_VISION_CPU"], "1")
+        self.assertEqual(cfg["args"][cfg["args"].index("--vision") + 1], "on")
+        self.assertNotIn("--vision", self.source["args"])
+        self.assertNotIn("HY4_VISION_CPU", rtx3090.configure(self.source, self.out)["env"])
+        src = dict(self.source, args=self.source["args"] + ["--vision", "on"])
+        self.assertEqual(rtx3090.configure(src, self.out, vision_cpu=True)["args"].count("--vision"), 1)
+        with self.assertRaisesRegex(ValueError, "vision off"):
+            rtx3090.configure(dict(self.source, args=self.source["args"] + ["--vision", "off"]),
+                             self.out, vision_cpu=True)
+
     def test_isolated(self):
         cfg = rtx3090.configure(self.source, self.out)
         self.assertEqual(self.source["env"]["HY4_HOT"], "0")
